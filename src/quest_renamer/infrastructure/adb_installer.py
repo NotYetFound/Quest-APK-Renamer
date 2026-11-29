@@ -20,7 +20,7 @@ from quest_renamer.domain.installation import (
     InstalledPackageConflict,
 )
 from quest_renamer.domain.models import BundleDraft
-from quest_renamer.domain.obb_names import parse_obb_filename
+from quest_renamer.domain.obb_names import PRESERVED_OBB, parse_obb_filename
 from quest_renamer.domain.operations import CancellationToken, OperationCancelled
 from quest_renamer.domain.package_ids import is_valid_package_id
 from quest_renamer.infrastructure.adb_device import find_adb
@@ -30,9 +30,9 @@ from quest_renamer.infrastructure.process_runner import (
     ProcessRunner,
 )
 
-_OBB_NAME = re.compile(r"[A-Za-z0-9._-]+\.obb", re.IGNORECASE)
-_STAGING_NAME = re.compile(r"\.qar-new-[0-9a-f]{12}-\d+-[A-Za-z0-9._-]+\.obb", re.IGNORECASE)
-_PARKED_NAME = re.compile(r"^([A-Za-z0-9._-]+\.obb)\.qar-old-[A-Za-z0-9-]+$", re.IGNORECASE)
+_OBB_NAME = PRESERVED_OBB
+_STAGING_NAME = re.compile(r"\.qar-new-[0-9a-f]{12}-\d+-[A-Za-z0-9 ._-]+\.obb", re.IGNORECASE)
+_PARKED_NAME = re.compile(r"^([A-Za-z0-9 ._-]+\.obb)\.qar-old-[A-Za-z0-9-]+$", re.IGNORECASE)
 # Transfers over wireless ADB can crawl at a few MB/s; never cut a large file short.
 _MIN_TRANSFER_TIMEOUT = 30 * 60
 _TRANSFER_FLOOR_RATE = 1024 * 1024  # bytes per second the timeout budgets for
@@ -276,9 +276,8 @@ class AdbApkInstaller:
                 report(0.0, "Checking file")
                 local_hash = self._local_sha256(source, token)
                 if (
-                    self._remote_file_size(target, shlex.quote(remote_path), token, log) == size
-                    and self._remote_sha256(target, shlex.quote(remote_path), token, log)
-                    == local_hash
+                    self._remote_file_size(target, remote_path, token, log) == size
+                    and self._remote_sha256(target, remote_path, token, log) == local_hash
                 ):
                     log(f"Extra file already matches on Quest: {relative}")
                     report(1.0, "Already verified")
@@ -289,9 +288,8 @@ class AdbApkInstaller:
                 )
                 self._push_with_progress(target, source, staged, size, token, log, report)
                 verified = (
-                    self._remote_file_size(target, shlex.quote(staged), token, log) == size
-                    and self._remote_sha256(target, shlex.quote(staged), token, log)
-                    == local_hash
+                    self._remote_file_size(target, staged, token, log) == size
+                    and self._remote_sha256(target, staged, token, log) == local_hash
                 )
                 if not verified:
                     raise BundleInstallError(f"The Quest did not receive {relative} intact.")
@@ -308,16 +306,15 @@ class AdbApkInstaller:
                     log=log,
                 )
                 if (
-                    self._remote_file_size(target, shlex.quote(remote_path), token, log) != size
-                    or self._remote_sha256(target, shlex.quote(remote_path), token, log)
-                    != local_hash
+                    self._remote_file_size(target, remote_path, token, log) != size
+                    or self._remote_sha256(target, remote_path, token, log) != local_hash
                 ):
                     raise BundleInstallError(f"Final verification failed for {relative}.")
             except OperationCancelled:
-                self._remove_remote(target, shlex.quote(staged), log)
+                self._remove_remote(target, staged, log)
                 raise
             except Exception as exc:
-                self._remove_remote(target, shlex.quote(staged), log)
+                self._remove_remote(target, staged, log)
                 raise BundleInstallError(
                     f"Extra file {relative} failed: {exc}",
                     apk_installed=True,
@@ -693,9 +690,7 @@ class AdbApkInstaller:
             # Wait before the first probe so short pushes never spawn extra commands.
             while not stop.wait(_PUSH_PROGRESS_INTERVAL):
                 try:
-                    current = self._remote_file_size(
-                        target, shlex.quote(staged), CancellationToken(), quiet
-                    )
+                    current = self._remote_file_size(target, staged, CancellationToken(), quiet)
                 except Exception:
                     continue
                 if current is None or size <= 0:
@@ -754,7 +749,13 @@ class AdbApkInstaller:
             # An interrupted activation left only the parked original; put it back.
             log(f"Restoring OBB parked by an interrupted install: {original}")
             self.runner.run(
-                (*target, "shell", "mv", f"{remote_root}/{name}", f"{remote_root}/{original}"),
+                (
+                    *target,
+                    "shell",
+                    "mv",
+                    shlex.quote(f"{remote_root}/{name}"),
+                    shlex.quote(f"{remote_root}/{original}"),
+                ),
                 log=log,
                 check=False,
             )
@@ -784,7 +785,13 @@ class AdbApkInstaller:
                     continue
                 if item.remote_existed:
                     self.runner.run(
-                        (*target, "shell", "mv", item.remote_path, item.backup_path),
+                        (
+                            *target,
+                            "shell",
+                            "mv",
+                            shlex.quote(item.remote_path),
+                            shlex.quote(item.backup_path),
+                        ),
                         token=token,
                         log=log,
                     )
@@ -793,7 +800,13 @@ class AdbApkInstaller:
                 activated.append(item)
                 incoming = item.staged_path or item.reused_path
                 self.runner.run(
-                    (*target, "shell", "mv", incoming, item.remote_path),
+                    (
+                        *target,
+                        "shell",
+                        "mv",
+                        shlex.quote(incoming),
+                        shlex.quote(item.remote_path),
+                    ),
                     token=token,
                     log=log,
                 )
@@ -897,7 +910,13 @@ class AdbApkInstaller:
                 continue
             if item.reused_path:
                 self.runner.run(
-                    (*target, "shell", "mv", item.remote_path, item.reused_path),
+                    (
+                        *target,
+                        "shell",
+                        "mv",
+                        shlex.quote(item.remote_path),
+                        shlex.quote(item.reused_path),
+                    ),
                     log=log,
                     check=False,
                 )
@@ -905,7 +924,13 @@ class AdbApkInstaller:
                 self._remove_remote(target, item.remote_path, log)
             if item.remote_existed and item.backup_path:
                 self.runner.run(
-                    (*target, "shell", "mv", item.backup_path, item.remote_path),
+                    (
+                        *target,
+                        "shell",
+                        "mv",
+                        shlex.quote(item.backup_path),
+                        shlex.quote(item.remote_path),
+                    ),
                     log=log,
                     check=False,
                 )
@@ -1004,8 +1029,8 @@ class AdbApkInstaller:
             return cache[path]
         digest_value = ""
         for command in (
-            (*target, "shell", "sha256sum", path),
-            (*target, "shell", "toybox", "sha256sum", path),
+            (*target, "shell", "sha256sum", shlex.quote(path)),
+            (*target, "shell", "toybox", "sha256sum", shlex.quote(path)),
         ):
             token.raise_if_cancelled()
             result = self.runner.run(command, log=log, check=False)
@@ -1042,7 +1067,7 @@ class AdbApkInstaller:
         log: Callable[[str], None],
     ) -> None:
         self.runner.run(
-            (*target, "shell", "rm", "-f", path),
+            (*target, "shell", "rm", "-f", shlex.quote(path)),
             log=log,
             check=False,
         )
@@ -1053,10 +1078,16 @@ class AdbApkInstaller:
         paths: list[str],
         log: Callable[[str], None],
     ) -> None:
-        # Names are regex-validated, so they can be passed unquoted in one command.
+        # adb shell forwards through a remote shell: quote every path exactly once.
         for start in range(0, len(paths), 32):
             self.runner.run(
-                (*target, "shell", "rm", "-f", *paths[start : start + 32]),
+                (
+                    *target,
+                    "shell",
+                    "rm",
+                    "-f",
+                    *(shlex.quote(path) for path in paths[start : start + 32]),
+                ),
                 log=log,
                 check=False,
             )
@@ -1103,8 +1134,8 @@ class AdbApkInstaller:
         log: Callable[[str], None],
     ) -> int | None:
         for command in (
-            (*target, "shell", "stat", "-c", "%s", remote_path),
-            (*target, "shell", "toybox", "stat", "-c", "%s", remote_path),
+            (*target, "shell", "stat", "-c", "%s", shlex.quote(remote_path)),
+            (*target, "shell", "toybox", "stat", "-c", "%s", shlex.quote(remote_path)),
         ):
             token.raise_if_cancelled()
             result = self.runner.run(

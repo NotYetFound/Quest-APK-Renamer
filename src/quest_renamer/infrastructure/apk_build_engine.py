@@ -6,7 +6,9 @@ import hashlib
 import os
 import shutil
 import tempfile
-from collections.abc import Callable
+import time
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from dataclasses import replace
 from pathlib import Path
 
@@ -56,6 +58,34 @@ from quest_renamer.infrastructure.toolchain import Toolchain
 
 ProgressCallback = Callable[[float, str], None]
 LogCallback = Callable[[str], None]
+
+
+@contextmanager
+def _build_workspace(cache_root: Path, log: LogCallback) -> Iterator[Path]:
+    """Keep best-effort scratch cleanup separate from the build's outcome.
+
+    Windows scanners can briefly hold decoded files after the tools exit. Retry
+    only our unique scratch directory, never the source or staged output.
+    """
+    work = Path(tempfile.mkdtemp(prefix="quest-renamer-build-", dir=cache_root))
+    try:
+        yield work
+    finally:
+        for attempt in range(3):
+            try:
+                shutil.rmtree(work)
+                break
+            except FileNotFoundError:
+                break
+            except OSError as exc:
+                if attempt < 2:
+                    time.sleep(0.1 * (attempt + 1))
+                else:
+                    log(
+                        f"Warning: temporary build files could not be removed: {work}. "
+                        f"This does not affect the build result. You can remove this "
+                        f"cache folder after closing the app. Cleanup error: {exc}"
+                    )
 
 
 def _format_bytes(value: int) -> str:
@@ -244,10 +274,7 @@ class StagedApkBuildEngine:
 
         try:
             progress(0.03, "Preparing isolated workspace")
-            with tempfile.TemporaryDirectory(
-                prefix="quest-renamer-build-", dir=self.cache_root
-            ) as temporary:
-                work = Path(temporary)
+            with _build_workspace(self.cache_root, log) as work:
                 decoded = work / "decoded"
                 unsigned = work / f"{request.package_name}-unsigned.apk"
                 signed = work / "signed"

@@ -19,6 +19,7 @@ from quest_renamer.infrastructure.addressables_catalog import (
 )
 from quest_renamer.infrastructure.apk_build_engine import (
     StagedApkBuildEngine,
+    _build_workspace,
     activate_source_replacement,
 )
 from quest_renamer.infrastructure.older_firmware_patch import PATCH_ID
@@ -96,6 +97,102 @@ class ExpansionPathToolRunner(SimulatedToolRunner):
 
 
 class BuildEngineTests(unittest.TestCase):
+    def test_workspace_cleanup_retries_transient_windows_error(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            remove = shutil.rmtree
+            calls: list[Path] = []
+            messages: list[str] = []
+
+            def transient_remove(path: Path) -> None:
+                calls.append(path)
+                if len(calls) == 1:
+                    raise OSError(145, "The directory is not empty")
+                remove(path)
+
+            with (
+                patch("quest_renamer.infrastructure.apk_build_engine.shutil.rmtree",
+                      side_effect=transient_remove),
+                patch("quest_renamer.infrastructure.apk_build_engine.time.sleep"),
+            ):
+                with _build_workspace(root, messages.append) as work:
+                    (work / "decoded").mkdir()
+                self.assertFalse(work.exists())
+            self.assertEqual(calls, [work, work])
+            self.assertEqual(messages, [])
+
+    def test_workspace_cleanup_does_not_mask_errors_or_cancellation(self) -> None:
+        from quest_renamer.domain.operations import OperationCancelled
+
+        with tempfile.TemporaryDirectory() as temporary:
+            for error in (BuildError("original build error"), OperationCancelled()):
+                with self.subTest(error=type(error).__name__):
+                    messages: list[str] = []
+                    with (
+                        patch("quest_renamer.infrastructure.apk_build_engine.shutil.rmtree",
+                              side_effect=PermissionError("locked decoded file")) as remove,
+                        patch("quest_renamer.infrastructure.apk_build_engine.time.sleep"),
+                        self.assertRaises(type(error)) as caught,
+                        _build_workspace(Path(temporary), messages.append),
+                    ):
+                        raise error
+                    self.assertIs(caught.exception, error)
+                    self.assertEqual(remove.call_count, 3)
+                    self.assertEqual(len(messages), 1)
+                    self.assertIn("locked decoded file", messages[0])
+
+    def test_locked_workspace_does_not_fail_completed_build(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            source = root / "source"
+            source.mkdir()
+            apk = source / "game.apk"
+            apk.write_bytes(b"original apk")
+            request = BuildRequest(
+                BundleDraft(source, apk, package_name="com.example.game"),
+                "com.mr.example.game", root / "output",
+            )
+            messages: list[str] = []
+            with (
+                patch("quest_renamer.infrastructure.apk_build_engine.shutil.rmtree",
+                      side_effect=OSError(145, "The directory is not empty")) as remove,
+                patch("quest_renamer.infrastructure.apk_build_engine.time.sleep"),
+            ):
+                result = self._engine(root).build(request, log=messages.append)
+            self.assertTrue(result.apk.is_file())
+            self.assertTrue(result.manifest.is_file())
+            self.assertEqual(apk.read_bytes(), b"original apk")
+            self.assertEqual(remove.call_count, 3)
+            warning = next(message for message in messages if "Cleanup error:" in message)
+            self.assertIn(str(root / "cache" / "quest-renamer-build-"), warning)
+
+    def test_build_preserves_spaced_asset_obb_names(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            source = root / "source"
+            source.mkdir()
+            apk = source / "game.apk"
+            apk.write_bytes(b"apk")
+            data = source / "com.example.game"
+            data.mkdir()
+            asset = data / "A lively Christmas on Fell Street_Motif.obb"
+            asset.write_bytes(b"puzzle")
+            main = data / "main.42.com.example.game.obb"
+            main.write_bytes(b"main")
+            request = BuildRequest(
+                BundleDraft(source, apk, (main, asset), package_name="com.example.game"),
+                "com.mr.example.game", root / "output",
+            )
+            result = self._engine(root).build(request)
+            self.assertEqual(
+                {path.name for path in result.obbs},
+                {"main.42.com.mr.example.game.obb", asset.name},
+            )
+            self.assertEqual(
+                (result.output_root / request.package_name / asset.name).read_bytes(), b"puzzle"
+            )
+            self.assertEqual(asset.read_bytes(), b"puzzle")
+
     def test_ambiguous_signer_output_cannot_skip_verification_or_replace_output(self) -> None:
         class RejectingVerifier(SimulatedToolRunner):
             def run(self, arguments: object, **kwargs: object) -> CommandResult:

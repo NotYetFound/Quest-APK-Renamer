@@ -1,4 +1,5 @@
 import hashlib
+import shlex
 import tempfile
 import unittest
 from pathlib import Path
@@ -144,7 +145,146 @@ class MemoryQuestRunner:
         return CommandResult(command, 0, ())
 
 
+class ShellMemoryQuestRunner(MemoryQuestRunner):
+    """Model adb shell's argument joining so missing path quotes fail the test."""
+
+    def run(self, arguments: object, **kwargs: object) -> CommandResult:
+        command = tuple(str(value) for value in arguments)  # type: ignore[union-attr]
+        if "shell" in command:
+            index = command.index("shell") + 1
+            command = (*command[:index], *shlex.split(" ".join(command[index:])))
+        return super().run(command, **kwargs)
+
+
 class AdbInstallerTests(unittest.TestCase):
+    def test_spaced_asset_verification_failure_can_retry_without_reinstalling_apk(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            adb, apk, obb = root / "adb", root / "game.apk", root / "Puzzle Name.obb"
+            adb.touch()
+            apk.write_bytes(b"apk")
+            obb.write_bytes(b"new puzzle")
+            remote = "/sdcard/Android/obb/com.example.game/Puzzle Name.obb"
+            runner = ShellMemoryQuestRunner(
+                {remote: b"old puzzle"}, corrupt_obb_after_install=True
+            )
+            installer = AdbApkInstaller(runner=runner)  # type: ignore[arg-type]
+            bundle = BundleDraft(root, apk, (obb,), package_name="com.example.game")
+            with patch.dict("os.environ", {"QAR_ADB": str(adb)}):
+                with self.assertRaises(BundleInstallError) as raised:
+                    installer.install_bundle(bundle, "QUEST", allow_existing=True)
+                self.assertTrue(raised.exception.apk_installed)
+                self.assertEqual(runner.remote, {remote: b"old puzzle"})
+                runner.corrupt_obb_after_install = False
+                installer.retry_obbs(bundle, "QUEST")
+            self.assertEqual(runner.remote, {remote: b"new puzzle"})
+            self.assertEqual(sum("install" in cmd for cmd in runner.commands), 1)
+
+    def test_spaced_asset_recovers_parked_original_and_cleans_staging(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            adb, apk, obb = root / "adb", root / "game.apk", root / "Puzzle Name.obb"
+            adb.touch()
+            apk.write_bytes(b"apk")
+            obb.write_bytes(b"puzzle")
+            remote_root = "/sdcard/Android/obb/com.example.game"
+            runner = ShellMemoryQuestRunner({
+                f"{remote_root}/{obb.name}.qar-old-abc123": b"puzzle",
+                f"{remote_root}/.qar-new-aaaaaaaaaaaa-1-{obb.name}": b"partial",
+            })
+            installer = AdbApkInstaller(runner=runner)  # type: ignore[arg-type]
+            with patch.dict("os.environ", {"QAR_ADB": str(adb)}):
+                installer.install_bundle(
+                    BundleDraft(root, apk, (obb,), package_name="com.example.game"),
+                    "QUEST", allow_existing=True,
+                )
+            self.assertEqual(runner.remote, {f"{remote_root}/{obb.name}": b"puzzle"})
+            self.assertFalse(any("push" in cmd for cmd in runner.commands))
+
+    def test_cancelling_spaced_asset_push_removes_only_its_temporary_file(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            adb, apk, obb = root / "adb", root / "game.apk", root / "Puzzle Name.obb"
+            adb.touch()
+            apk.write_bytes(b"apk")
+            obb.write_bytes(b"new puzzle")
+            remote = "/sdcard/Android/obb/com.example.game/Puzzle Name.obb"
+            token = CancellationToken()
+
+            class CancelPush(ShellMemoryQuestRunner):
+                def run(self, arguments: object, **kwargs: object) -> CommandResult:
+                    result = super().run(arguments, **kwargs)
+                    if "push" in result.command:
+                        token.cancel()
+                    return result
+
+            runner = CancelPush({remote: b"old puzzle"})
+            installer = AdbApkInstaller(runner=runner)  # type: ignore[arg-type]
+            with (
+                patch.dict("os.environ", {"QAR_ADB": str(adb)}),
+                self.assertRaises(OperationCancelled),
+            ):
+                installer.install_bundle(
+                    BundleDraft(root, apk, (obb,), package_name="com.example.game"),
+                    "QUEST", allow_existing=True, token=token,
+                )
+            self.assertEqual(runner.remote, {remote: b"old puzzle"})
+
+    def test_asset_obbs_with_spaces_install_verify_and_retry_without_renaming(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            adb, apk = root / "adb", root / "game.apk"
+            adb.touch()
+            apk.write_bytes(b"apk")
+            names = (
+                "1932 Certo camera_Motif.obb",
+                "99 Domes Mosque_Motif.obb",
+                "A lively Christmas on Fell Street_Motif.obb",
+            )
+            obbs = tuple(root / name for name in names)
+            for index, obb in enumerate(obbs):
+                obb.write_bytes(f"new puzzle {index}".encode())
+            remote_root = "/sdcard/Android/obb/com.example.game"
+            runner = ShellMemoryQuestRunner(
+                {
+                    f"{remote_root}/{names[0]}": b"old puzzle 0",
+                    f"{remote_root}/Unrelated puzzle.obb": b"untouched",
+                }
+            )
+            installer = AdbApkInstaller(runner=runner)  # type: ignore[arg-type]
+            bundle = BundleDraft(root, apk, obbs, package_name="com.example.game")
+            with patch.dict("os.environ", {"QAR_ADB": str(adb)}):
+                installer.install_bundle(bundle, "QUEST", allow_existing=True)
+                pushes = sum("push" in cmd for cmd in runner.commands)
+                installer.retry_obbs(bundle, "QUEST")
+                self.assertEqual(sum("push" in cmd for cmd in runner.commands), pushes)
+            for obb in obbs:
+                self.assertEqual(runner.remote[f"{remote_root}/{obb.name}"], obb.read_bytes())
+            self.assertEqual(runner.remote[f"{remote_root}/Unrelated puzzle.obb"], b"untouched")
+            self.assertFalse(any(".qar-" in path for path in runner.remote))
+            self.assertEqual(sum("install" in cmd for cmd in runner.commands), 1)
+
+    def test_failed_install_restores_spaced_asset_obb(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            adb, apk, obb = root / "adb", root / "game.apk", root / "Puzzle Name.obb"
+            adb.touch()
+            apk.write_bytes(b"apk")
+            obb.write_bytes(b"new puzzle")
+            remote = "/sdcard/Android/obb/com.example.game/Puzzle Name.obb"
+            runner = ShellMemoryQuestRunner({remote: b"old puzzle"}, install_success=False)
+            installer = AdbApkInstaller(runner=runner)  # type: ignore[arg-type]
+            with (
+                patch.dict("os.environ", {"QAR_ADB": str(adb)}),
+                self.assertRaises(BundleInstallError),
+            ):
+                installer.install_bundle(
+                    BundleDraft(root, apk, (obb,), package_name="com.example.game"),
+                    "QUEST",
+                    allow_existing=True,
+                )
+            self.assertEqual(runner.remote, {remote: b"old puzzle"})
+
     def test_bundle_install_pushes_and_verifies_every_obb_and_package(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
@@ -366,10 +506,7 @@ class AdbInstallerTests(unittest.TestCase):
             obb.write_bytes(b"new chunk")
             remote_root = "/sdcard/Android/obb/com.example.game"
             current = f"{remote_root}/{obb.name}"
-            stale = (
-                f"{remote_root}/"
-                "patch.pakchunk0-Android_ETC2.com.example.game.obb"
-            )
+            stale = f"{remote_root}/patch.pakchunk0-Android_ETC2.com.example.game.obb"
             unrelated = f"{remote_root}/patch.pakchunk0-Android_ASTC.com.other.game.obb"
             runner = MemoryQuestRunner({stale: b"old chunk", unrelated: b"other"})
             installer = AdbApkInstaller(runner=runner)  # type: ignore[arg-type]

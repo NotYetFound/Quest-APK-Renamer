@@ -101,7 +101,7 @@ class BundleOutputTests(unittest.TestCase):
 
     def test_unsafe_asset_obb_name_is_rejected(self) -> None:
         root = Path("/bundle")
-        source = root / "bad asset.obb"
+        source = root / "bad;asset.obb"
         request = BuildRequest(
             BundleDraft(root, root / "game.apk", (source,), package_name="com.example.game"),
             "com.dev.example.game",

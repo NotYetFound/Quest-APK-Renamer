@@ -3,12 +3,39 @@ from pathlib import Path
 
 from quest_renamer.domain.obb_names import (
     ObbNameError,
+    is_safe_preserved_obb,
     parse_obb_filename,
     renamed_obb_filenames,
 )
 
 
 class ObbNameTests(unittest.TestCase):
+    def test_named_puzzle_obbs_keep_spaces_and_spelling(self) -> None:
+        names = (
+            "1932 Certo camera_Motif.obb",
+            "99 Domes Mosque_Motif.obb",
+            "A lively Christmas on Fell Street_Motif.obb",
+        )
+        self.assertEqual(
+            renamed_obb_filenames(
+                tuple(Path(name) for name in names),
+                source_package="com.example.game",
+                target_package="com.mr.example.game",
+            ),
+            names,
+        )
+        for unsafe in (
+            "../Puzzle.obb",
+            "/Puzzle.obb",
+            "A\\Puzzle.obb",
+            "A\nPuzzle.obb",
+            "A\tPuzzle.obb",
+            "A;whoami.obb",
+            "-Puzzle.obb",
+        ):
+            with self.subTest(name=unsafe):
+                self.assertFalse(is_safe_preserved_obb(unsafe))
+
     def test_parser_accepts_numeric_and_unreal_chunk_tags(self) -> None:
         numeric = parse_obb_filename("main.5513.com.Sanzaru.Wrath2.obb")
         chunk = parse_obb_filename(

@@ -9,6 +9,26 @@ from quest_renamer.infrastructure.local_bundles import (
 
 
 class LocalBundleTests(unittest.TestCase):
+    def test_package_folder_accepts_spaced_puzzle_names(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            (root / "game.apk").write_bytes(b"apk")
+            data = root / "com.example.game"
+            data.mkdir()
+            names = (
+                "1932 Certo camera_Motif.obb", "99 Domes Mosque_Motif.obb",
+                "A lively Christmas on Fell Street_Motif.obb",
+            )
+            for name in names:
+                (data / name).write_bytes(b"puzzle")
+            (root / "release.manifest").write_text(
+                "Game Name;Package Name;Version Code\nPuzzles;com.example.game;906\n"
+            )
+            inspector = LocalBundleInspector()
+            bundle = inspector.inspect_folder(root)
+            analyzed = inspector.apply_apk_identity(bundle, "com.example.game")
+            self.assertEqual({path.name for path in analyzed.obbs}, set(names))
+
     def test_analysis_refuses_to_silently_drop_previously_discovered_obbs(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
@@ -165,7 +185,7 @@ class LocalBundleTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             (root / "game.apk").write_bytes(b"apk")
-            (root / "bad asset.obb").write_bytes(b"data")
+            (root / "bad;asset.obb").write_bytes(b"data")
 
             with self.assertRaisesRegex(BundleSelectionError, "unsupported names"):
                 LocalBundleInspector().inspect_folder(root)

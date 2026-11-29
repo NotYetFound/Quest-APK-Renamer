@@ -2,6 +2,23 @@
 
 All notable changes to Quest APK Renamer are recorded here.
 
+## [Unreleased]
+
+## [1.5.4] - 2026-11-29
+
+### Fixed
+
+- Retry temporary build-workspace cleanup and log any remaining cache folder instead of
+  failing a completed build or hiding its original error when Windows cannot remove it (#42).
+- Accept package-folder asset OBB filenames containing spaces, such as Puzzling Places
+  puzzle files, and preserve their names while renaming the containing package folder (#41).
+- Quote remote transfer paths consistently for size/hash verification, activation, retry,
+  cancellation cleanup, and recovery of interrupted OBB installs.
+
+### Changed
+
+- Add versions 1.5.2, 1.5.3, and 1.5.4 to the bug-report template.
+
 ## [1.5.3] - 2026-11-20
 
 ### Added

@@ -9,7 +9,7 @@ from pathlib import Path
 from quest_renamer.domain.package_ids import is_valid_package_id
 
 OBB_TAG = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]*$")
-PRESERVED_OBB = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*\.obb$", re.IGNORECASE)
+PRESERVED_OBB = re.compile(r"^[A-Za-z0-9][A-Za-z0-9 ._-]*\.obb$", re.IGNORECASE)
 
 
 class ObbNameError(ValueError):
