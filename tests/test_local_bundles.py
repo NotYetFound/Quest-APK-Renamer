@@ -18,6 +18,9 @@ class LocalBundleTests(unittest.TestCase):
             names = (
                 "1932 Certo camera_Motif.obb", "99 Domes Mosque_Motif.obb",
                 "A lively Christmas on Fell Street_Motif.obb",
+                "Ambrose Dudley's Tomb_Motif.obb",
+                "TheHaus Room #106 by Gogoplata_Motif.obb",
+                "Wooden & Ivory Geisha_Motif.obb",
             )
             for name in names:
                 (data / name).write_bytes(b"puzzle")

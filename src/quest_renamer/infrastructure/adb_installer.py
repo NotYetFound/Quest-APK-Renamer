@@ -20,7 +20,11 @@ from quest_renamer.domain.installation import (
     InstalledPackageConflict,
 )
 from quest_renamer.domain.models import BundleDraft
-from quest_renamer.domain.obb_names import PRESERVED_OBB, parse_obb_filename
+from quest_renamer.domain.obb_names import (
+    PRESERVED_OBB,
+    PRESERVED_OBB_PATTERN,
+    parse_obb_filename,
+)
 from quest_renamer.domain.operations import CancellationToken, OperationCancelled
 from quest_renamer.domain.package_ids import is_valid_package_id
 from quest_renamer.infrastructure.adb_device import find_adb
@@ -31,8 +35,12 @@ from quest_renamer.infrastructure.process_runner import (
 )
 
 _OBB_NAME = PRESERVED_OBB
-_STAGING_NAME = re.compile(r"\.qar-new-[0-9a-f]{12}-\d+-[A-Za-z0-9 ._-]+\.obb", re.IGNORECASE)
-_PARKED_NAME = re.compile(r"^([A-Za-z0-9 ._-]+\.obb)\.qar-old-[A-Za-z0-9-]+$", re.IGNORECASE)
+_STAGING_NAME = re.compile(
+    rf"\.qar-new-[0-9a-f]{{12}}-\d+-{PRESERVED_OBB_PATTERN}", re.IGNORECASE
+)
+_PARKED_NAME = re.compile(
+    rf"({PRESERVED_OBB_PATTERN})\.qar-old-[A-Za-z0-9-]+", re.IGNORECASE
+)
 # Transfers over wireless ADB can crawl at a few MB/s; never cut a large file short.
 _MIN_TRANSFER_TIMEOUT = 30 * 60
 _TRANSFER_FLOOR_RATE = 1024 * 1024  # bytes per second the timeout budgets for

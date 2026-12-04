@@ -10,11 +10,24 @@ from quest_renamer.domain.obb_names import (
 
 
 class ObbNameTests(unittest.TestCase):
+    def test_punctuated_asset_names_still_reject_case_insensitive_collisions(self) -> None:
+        with self.assertRaisesRegex(ObbNameError, "overwrite the same output"):
+            renamed_obb_filenames(
+                (Path("Artist's Room #106 & Workshop.obb"),
+                 Path("ARTIST'S ROOM #106 & WORKSHOP.OBB")),
+                source_package="com.example.game",
+                target_package="com.mr.example.game",
+            )
+
     def test_named_puzzle_obbs_keep_spaces_and_spelling(self) -> None:
         names = (
             "1932 Certo camera_Motif.obb",
             "99 Domes Mosque_Motif.obb",
             "A lively Christmas on Fell Street_Motif.obb",
+            "Ambrose Dudley's Tomb_Motif.obb",
+            "TheHaus Room #106 by Gogoplata_Motif.obb",
+            "Wooden & Ivory Geisha_Motif.obb",
+            "Artist's Room #106 & Workshop.OBB",
         )
         self.assertEqual(
             renamed_obb_filenames(
@@ -31,6 +44,12 @@ class ObbNameTests(unittest.TestCase):
             "A\nPuzzle.obb",
             "A\tPuzzle.obb",
             "A;whoami.obb",
+            "A`whoami`.obb",
+            "A$(whoami).obb",
+            "A|whoami.obb",
+            "A\rPuzzle.obb",
+            "A\x00Puzzle.obb",
+            "A:Puzzle.obb",
             "-Puzzle.obb",
         ):
             with self.subTest(name=unsafe):

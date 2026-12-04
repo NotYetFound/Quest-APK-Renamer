@@ -97,6 +97,29 @@ class ExpansionPathToolRunner(SimulatedToolRunner):
 
 
 class BuildEngineTests(unittest.TestCase):
+    def test_hdog_only_game_data_is_copied_to_renamed_package_folder(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            source = root / "source"
+            source.mkdir()
+            apk = source / "game.apk"
+            apk.write_bytes(b"apk")
+            data = source / "com.example.game"
+            data.mkdir()
+            for name in ("footlong.base.hdog", "footlong.preorder_meta.hdog"):
+                (data / name).write_bytes(name.encode())
+            request = BuildRequest(
+                BundleDraft(source, apk, package_name=data.name),
+                "com.mr.example.game", root / "output",
+            )
+            result = self._engine(root).build(request)
+            self.assertEqual(result.obbs, ())
+            for path in data.iterdir():
+                self.assertEqual(
+                    (result.output_root / request.package_name / path.name).read_bytes(),
+                    path.read_bytes(),
+                )
+
     def test_workspace_cleanup_retries_transient_windows_error(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
@@ -175,23 +198,31 @@ class BuildEngineTests(unittest.TestCase):
             apk.write_bytes(b"apk")
             data = source / "com.example.game"
             data.mkdir()
-            asset = data / "A lively Christmas on Fell Street_Motif.obb"
-            asset.write_bytes(b"puzzle")
+            assets = tuple(data / name for name in (
+                "A lively Christmas on Fell Street_Motif.obb",
+                "Ambrose Dudley's Tomb_Motif.obb",
+                "TheHaus Room #106 by Gogoplata_Motif.obb",
+                "Wooden & Ivory Geisha_Motif.obb",
+            ))
+            for asset in assets:
+                asset.write_bytes(b"puzzle")
             main = data / "main.42.com.example.game.obb"
             main.write_bytes(b"main")
             request = BuildRequest(
-                BundleDraft(source, apk, (main, asset), package_name="com.example.game"),
+                BundleDraft(source, apk, (main, *assets), package_name="com.example.game"),
                 "com.mr.example.game", root / "output",
             )
             result = self._engine(root).build(request)
             self.assertEqual(
                 {path.name for path in result.obbs},
-                {"main.42.com.mr.example.game.obb", asset.name},
+                {"main.42.com.mr.example.game.obb", *(asset.name for asset in assets)},
             )
-            self.assertEqual(
-                (result.output_root / request.package_name / asset.name).read_bytes(), b"puzzle"
-            )
-            self.assertEqual(asset.read_bytes(), b"puzzle")
+            for asset in assets:
+                self.assertEqual(
+                    (result.output_root / request.package_name / asset.name).read_bytes(),
+                    b"puzzle",
+                )
+                self.assertEqual(asset.read_bytes(), b"puzzle")
 
     def test_ambiguous_signer_output_cannot_skip_verification_or_replace_output(self) -> None:
         class RejectingVerifier(SimulatedToolRunner):

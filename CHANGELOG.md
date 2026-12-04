@@ -4,6 +4,23 @@ All notable changes to Quest APK Renamer are recorded here.
 
 ## [Unreleased]
 
+## [1.5.5] - 2026-12-03
+
+### Fixed
+
+- Show non-OBB game-data counts in the bulk queue, including `.hdog` files, rather
+  than misleadingly showing only "No OBB files". Reconcile bulk OBB discovery
+  against the analyzed APK's package ID, just like individual selections.
+- Improve populated APK Inspector text clarity with the system font, native hinted
+  rendering, larger text, and clearer contrast while keeping values selectable.
+- Accept asset OBB filenames containing apostrophes, hashes, and ampersands,
+  including Puzzling Places puzzle files. Preserve the exact filenames through
+  discovery, building, installation, retries, and interrupted-install recovery (#41).
+
+### Changed
+
+- Add version 1.5.5 to the bug-report template.
+
 ## [1.5.4] - 2026-11-29
 
 ### Fixed

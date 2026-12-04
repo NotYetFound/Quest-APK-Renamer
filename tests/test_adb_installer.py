@@ -152,19 +152,25 @@ class ShellMemoryQuestRunner(MemoryQuestRunner):
         command = tuple(str(value) for value in arguments)  # type: ignore[union-attr]
         if "shell" in command:
             index = command.index("shell") + 1
-            command = (*command[:index], *shlex.split(" ".join(command[index:])))
+            lexer = shlex.shlex(" ".join(command[index:]), posix=True, punctuation_chars=True)
+            lexer.whitespace_split = True
+            words = tuple(lexer)
+            if any(word in {"&", "&&", ";", "|", "||", "<", ">"} for word in words):
+                raise AssertionError("An OBB path became a shell operator")
+            command = (*command[:index], *words)
         return super().run(command, **kwargs)
 
 
 class AdbInstallerTests(unittest.TestCase):
-    def test_spaced_asset_verification_failure_can_retry_without_reinstalling_apk(self) -> None:
+    def test_punctuated_asset_verification_failure_retries_without_apk_install(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
-            adb, apk, obb = root / "adb", root / "game.apk", root / "Puzzle Name.obb"
+            adb, apk = root / "adb", root / "game.apk"
+            obb = root / "Artist's Room #106 & Workshop.obb"
             adb.touch()
             apk.write_bytes(b"apk")
             obb.write_bytes(b"new puzzle")
-            remote = "/sdcard/Android/obb/com.example.game/Puzzle Name.obb"
+            remote = f"/sdcard/Android/obb/com.example.game/{obb.name}"
             runner = ShellMemoryQuestRunner(
                 {remote: b"old puzzle"}, corrupt_obb_after_install=True
             )
@@ -180,10 +186,11 @@ class AdbInstallerTests(unittest.TestCase):
             self.assertEqual(runner.remote, {remote: b"new puzzle"})
             self.assertEqual(sum("install" in cmd for cmd in runner.commands), 1)
 
-    def test_spaced_asset_recovers_parked_original_and_cleans_staging(self) -> None:
+    def test_punctuated_asset_recovers_parked_original_and_cleans_staging(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
-            adb, apk, obb = root / "adb", root / "game.apk", root / "Puzzle Name.obb"
+            adb, apk = root / "adb", root / "game.apk"
+            obb = root / "Artist's Room #106 & Workshop.obb"
             adb.touch()
             apk.write_bytes(b"apk")
             obb.write_bytes(b"puzzle")
@@ -201,14 +208,15 @@ class AdbInstallerTests(unittest.TestCase):
             self.assertEqual(runner.remote, {f"{remote_root}/{obb.name}": b"puzzle"})
             self.assertFalse(any("push" in cmd for cmd in runner.commands))
 
-    def test_cancelling_spaced_asset_push_removes_only_its_temporary_file(self) -> None:
+    def test_cancelling_punctuated_asset_push_removes_only_its_temporary_file(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
-            adb, apk, obb = root / "adb", root / "game.apk", root / "Puzzle Name.obb"
+            adb, apk = root / "adb", root / "game.apk"
+            obb = root / "Artist's Room #106 & Workshop.obb"
             adb.touch()
             apk.write_bytes(b"apk")
             obb.write_bytes(b"new puzzle")
-            remote = "/sdcard/Android/obb/com.example.game/Puzzle Name.obb"
+            remote = f"/sdcard/Android/obb/com.example.game/{obb.name}"
             token = CancellationToken()
 
             class CancelPush(ShellMemoryQuestRunner):
@@ -240,6 +248,10 @@ class AdbInstallerTests(unittest.TestCase):
                 "1932 Certo camera_Motif.obb",
                 "99 Domes Mosque_Motif.obb",
                 "A lively Christmas on Fell Street_Motif.obb",
+                "Ambrose Dudley's Tomb_Motif.obb",
+                "TheHaus Room #106 by Gogoplata_Motif.obb",
+                "Wooden & Ivory Geisha_Motif.obb",
+                "Artist's Room #106 & Workshop.OBB",
             )
             obbs = tuple(root / name for name in names)
             for index, obb in enumerate(obbs):
@@ -264,14 +276,15 @@ class AdbInstallerTests(unittest.TestCase):
             self.assertFalse(any(".qar-" in path for path in runner.remote))
             self.assertEqual(sum("install" in cmd for cmd in runner.commands), 1)
 
-    def test_failed_install_restores_spaced_asset_obb(self) -> None:
+    def test_failed_install_restores_punctuated_asset_obb(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
-            adb, apk, obb = root / "adb", root / "game.apk", root / "Puzzle Name.obb"
+            adb, apk = root / "adb", root / "game.apk"
+            obb = root / "Artist's Room #106 & Workshop.obb"
             adb.touch()
             apk.write_bytes(b"apk")
             obb.write_bytes(b"new puzzle")
-            remote = "/sdcard/Android/obb/com.example.game/Puzzle Name.obb"
+            remote = f"/sdcard/Android/obb/com.example.game/{obb.name}"
             runner = ShellMemoryQuestRunner({remote: b"old puzzle"}, install_success=False)
             installer = AdbApkInstaller(runner=runner)  # type: ignore[arg-type]
             with (

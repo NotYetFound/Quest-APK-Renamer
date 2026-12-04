@@ -2,9 +2,11 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from PySide6.QtCore import QCoreApplication, QUrl
 
+from quest_renamer.domain.analysis import ApkAnalysis
 from quest_renamer.domain.build import BuildError, BuildResult, PackageRewriteReport
 from quest_renamer.domain.installation import BundleInstallError, BundleInstallResult
 from quest_renamer.domain.models import BuildRequest, BundleDraft, DeviceSnapshot
@@ -62,6 +64,65 @@ class SelectiveInstaller:
 
 
 class BulkControllerTests(unittest.TestCase):
+    def test_bulk_scan_counts_hdog_data_without_obbs_or_ui_thread_scanning(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            game = root / "Game"
+            self._game(game, "com.example.game")
+            data = game / "com.example.game"
+            data.mkdir()
+            for name in ("footlong.base.hdog", "footlong.preorder_meta.hdog"):
+                (data / name).write_bytes(b"game data")
+            controller = self._controller(root)
+            controller._add_worker((game,), False)
+            entry = controller._model.entries()[0]
+            self.assertEqual(entry.extra_file_count, 2)
+            self.assertEqual(entry.source.obbs, ())
+            with patch(
+                "quest_renamer.domain.models.package_extra_files",
+                side_effect=AssertionError("Summary must not scan files on the UI thread"),
+            ):
+                self.assertEqual(
+                    controller._model.data(controller._model.index(0),
+                                           controller._model.ObbSummaryRole),
+                    "2 extra data files",
+                )
+
+    def test_bulk_analysis_rediscovers_obbs_for_actual_package(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            game = root / "Game"
+            self._game(game, "com.example.stale")
+            (game / "com.example.stale").mkdir()
+            data = game / "com.example.actual"
+            data.mkdir()
+            obb = data / "main.42.com.example.actual.obb"
+            obb.write_bytes(b"obb")
+            controller = self._controller(root)
+            with patch.object(controller, "_analyzer") as analyzer:
+                analyzer.analyze.return_value = ApkAnalysis(game / "game.apk", data.name)
+                controller._add_worker((game,), False)
+            entry = controller._model.entries()[0]
+            self.assertEqual(entry.source.obbs, (obb.resolve(),))
+            self.assertEqual(entry.data_summary, "1 OBB file")
+
+    def test_bulk_analysis_rejects_instead_of_silently_dropping_wrong_obbs(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            game = root / "Game"
+            self._game(game, "com.example.stale")
+            data = game / "com.example.stale"
+            data.mkdir()
+            (data / "main.42.com.example.stale.obb").write_bytes(b"wrong obb")
+            controller = self._controller(root)
+            with patch.object(controller, "_analyzer") as analyzer:
+                analyzer.analyze.return_value = ApkAnalysis(
+                    game / "game.apk", "com.example.actual"
+                )
+                controller._add_worker((game,), False)
+            self.assertEqual(controller.count, 0)
+            self.assertIn("do not match the APK", controller.status)
+
     @classmethod
     def setUpClass(cls) -> None:
         cls.application = QCoreApplication.instance() or QCoreApplication([])

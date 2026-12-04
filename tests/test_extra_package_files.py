@@ -18,6 +18,29 @@ from quest_renamer.services.preflight import AutomaticPreflight
 
 
 class ExtraFilesTests(unittest.TestCase):
+    def test_hdog_only_game_data_is_installed_and_verified_without_obbs(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            apk, adb = root / "game.apk", root / "adb"
+            apk.write_bytes(b"apk")
+            adb.touch()
+            data = root / "com.mr.example.game"
+            data.mkdir()
+            names = ("footlong.base.hdog", "footlong.preorder_meta.hdog")
+            for name in names:
+                (data / name).write_bytes(name.encode())
+            runner = MemoryQuestRunner({})
+            installer = AdbApkInstaller(runner=runner)  # type: ignore[arg-type]
+            with patch.dict("os.environ", {"QAR_ADB": str(adb)}):
+                installer.install_bundle(
+                    BundleDraft(root, apk, package_name=data.name),
+                    "QUEST", allow_existing=True,
+                )
+            self.assertEqual(runner.remote, {
+                f"/sdcard/Android/obb/{data.name}/{name}": name.encode() for name in names
+            })
+            self.assertTrue(any("sha256sum" in cmd for cmd in runner.commands))
+
     def test_capacity_check_includes_extra_files(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)

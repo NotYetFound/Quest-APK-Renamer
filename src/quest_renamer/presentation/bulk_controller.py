@@ -55,6 +55,18 @@ class BulkEntry:
     progress: float = 0.0
     built: bool = False
     installed: bool = False
+    extra_file_count: int = 0
+
+    @property
+    def data_summary(self) -> str:
+        parts: list[str] = []
+        if self.source.obbs:
+            count = len(self.source.obbs)
+            parts.append(f"{count} OBB file{'s' if count != 1 else ''}")
+        if self.extra_file_count:
+            count = self.extra_file_count
+            parts.append(f"{count} extra data file{'s' if count != 1 else ''}")
+        return " • ".join(parts) or "APK only"
 
 
 @dataclass(frozen=True, slots=True)
@@ -120,11 +132,7 @@ class BulkQueueModel(QAbstractListModel):
             self.FolderNameRole: entry.source.root.name,
             self.FolderPathRole: str(entry.source.root),
             self.ApkNameRole: entry.source.apk.name,
-            self.ObbSummaryRole: (
-                f"{len(entry.source.obbs)} OBB file{'s' if len(entry.source.obbs) != 1 else ''}"
-                if entry.source.obbs
-                else "No OBB files"
-            ),
+            self.ObbSummaryRole: entry.data_summary,
             self.CurrentPackageRole: entry.current_package,
             self.TargetPackageRole: entry.target_package,
             self.StatusRole: entry.status,
@@ -582,6 +590,7 @@ class BulkController(QObject):
                     except Exception as exc:
                         analysis_warning = f"APK analysis warning: {exc}"
                 if analysis is not None:
+                    bundle = self._inspector.apply_apk_identity(bundle, analysis.package_name)
                     bundle = replace(
                         bundle,
                         package_name=analysis.package_name,
@@ -603,6 +612,7 @@ class BulkController(QObject):
                         ),
                         detail=analysis_warning or "Ready for the queue",
                         tone="warning" if analysis_warning else "neutral",
+                        extra_file_count=len(bundle.extra_files),
                     )
                 )
             except (BundleSelectionError, OSError, ValueError) as exc:

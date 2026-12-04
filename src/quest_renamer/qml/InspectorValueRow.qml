@@ -13,13 +13,13 @@ Item {
         anchors.leftMargin: 18
         anchors.rightMargin: 18
         spacing: 18
-        Text {
+        InspectorText {
+            id: labelText
             text: root.label
-            color: "#888888"
-            font.pixelSize: 10
+            color: "#aaaaaa"
             Layout.preferredWidth: 150
             Layout.alignment: Qt.AlignTop
-            Layout.topMargin: 12
+            Layout.topMargin: 11
         }
         TextEdit {
             id: valueText
@@ -28,12 +28,15 @@ Item {
             Layout.topMargin: 10
             Layout.bottomMargin: 8
             text: root.value
-            color: "#d0d0d0"
-            font.pixelSize: 10
-            font.family: !root.monospace ? ""
+            color: "#eeeeee"
+            font.pixelSize: 13
+            font.family: !root.monospace ? labelText.font.family
                        : Qt.platform.os === "windows" ? "Consolas"
                        : Qt.platform.os === "osx" ? "Menlo"
                        : "monospace"
+            font.hintingPreference: Font.PreferFullHinting
+            renderType: TextEdit.NativeRendering
+            textFormat: TextEdit.PlainText
             readOnly: true
             selectByMouse: true
             wrapMode: TextEdit.WrapAnywhere

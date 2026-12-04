@@ -137,10 +137,10 @@ Item {
                             id: tabButton
                             required property string modelData
                             text: modelData
-                            contentItem: Text {
+                            contentItem: InspectorText {
                                 text: tabButton.text
                                 color: tabButton.checked ? root.textPrimary : "#858585"
-                                font.pixelSize: 11
+                                font.pixelSize: 13
                                 font.weight: tabButton.checked ? Font.DemiBold : Font.Normal
                                 horizontalAlignment: Text.AlignHCenter
                                 verticalAlignment: Text.AlignVCenter
@@ -173,7 +173,7 @@ Item {
                         anchors.centerIn: parent
                         width: Math.min(parent.width - 80, 470)
                         spacing: 9
-                        Text {
+                        InspectorText {
                             width: parent.width
                             text: inspectorController.isBusy ? "Inspecting APK…" : "No inspection results yet"
                             color: root.textPrimary
@@ -181,7 +181,7 @@ Item {
                             font.weight: Font.DemiBold
                             horizontalAlignment: Text.AlignHCenter
                         }
-                        Text {
+                        InspectorText {
                             width: parent.width
                             text: inspectorController.status
                                   + (inspectorController.isBusy
@@ -229,15 +229,15 @@ Item {
                                     value: modelData.value
                                 }
                             }
-                            Text {
+                            InspectorText {
                                 Layout.fillWidth: true
                                 Layout.leftMargin: 18
                                 Layout.rightMargin: 18
                                 Layout.topMargin: 16
                                 Layout.bottomMargin: 5
                                 text: "FILE HASHES"
-                                color: "#777777"
-                                font.pixelSize: 9
+                                color: "#aaaaaa"
+                                font.pixelSize: 11
                                 font.weight: Font.DemiBold
                                 font.letterSpacing: 1
                             }
@@ -286,9 +286,9 @@ Item {
                                 anchors.fill: parent
                                 anchors.leftMargin: 14
                                 anchors.rightMargin: 14
-                                Text { text: "TYPE"; color: "#777777"; font.pixelSize: 9; Layout.preferredWidth: 90 }
-                                Text { text: "PERMISSION OR FEATURE"; color: "#777777"; font.pixelSize: 9; Layout.fillWidth: true }
-                                Text { text: "REQUIRED"; color: "#777777"; font.pixelSize: 9; Layout.preferredWidth: 70; horizontalAlignment: Text.AlignRight }
+                                InspectorText { text: "TYPE"; color: "#aaaaaa"; font.pixelSize: 11; Layout.preferredWidth: 90 }
+                                InspectorText { text: "PERMISSION OR FEATURE"; color: "#aaaaaa"; font.pixelSize: 11; Layout.fillWidth: true }
+                                InspectorText { text: "REQUIRED"; color: "#aaaaaa"; font.pixelSize: 11; Layout.preferredWidth: 70; horizontalAlignment: Text.AlignRight }
                             }
                         }
                         ListView {
@@ -304,15 +304,15 @@ Item {
                                 required property var modelData
                                 required property int index
                                 width: ListView.view.width
-                                height: 36
+                                height: 40
                                 color: index % 2 ? "#1b1b1f" : "#1d1d21"
                                 RowLayout {
                                     anchors.fill: parent
                                     anchors.leftMargin: 14
                                     anchors.rightMargin: 14
-                                    Text { text: permissionRow.modelData.kind; color: "#8d8d8d"; font.pixelSize: 10; Layout.preferredWidth: 90 }
-                                    Text { text: permissionRow.modelData.name; color: "#cccccc"; font.pixelSize: 10; Layout.fillWidth: true; elide: Text.ElideMiddle }
-                                    Text { text: permissionRow.modelData.required; color: "#a0a0a0"; font.pixelSize: 10; Layout.preferredWidth: 70; horizontalAlignment: Text.AlignRight }
+                                    InspectorText { text: permissionRow.modelData.kind; color: "#aaaaaa"; Layout.preferredWidth: 90 }
+                                    InspectorText { text: permissionRow.modelData.name; color: "#eeeeee"; Layout.fillWidth: true; elide: Text.ElideMiddle }
+                                    InspectorText { text: permissionRow.modelData.required; color: "#aaaaaa"; Layout.preferredWidth: 70; horizontalAlignment: Text.AlignRight }
                                 }
                             }
                         }
@@ -322,19 +322,25 @@ Item {
                         spacing: 0
                         Rectangle {
                             Layout.fillWidth: true
-                            Layout.preferredHeight: inspectorController.nativeWarning ? 70 : 48
+                            Layout.preferredHeight: Math.max(48, previewSummary.implicitHeight + 24)
                             color: "#17171a"
                             ColumnLayout {
+                                id: previewSummary
                                 anchors.fill: parent
                                 anchors.margins: 12
                                 spacing: 3
-                                Text { text: inspectorController.referenceSummary; color: "#bdbdbd"; font.pixelSize: 11 }
-                                Text {
+                                InspectorText {
+                                    Layout.fillWidth: true
+                                    text: inspectorController.referenceSummary
+                                    color: "#dddddd"
+                                    wrapMode: Text.WordWrap
+                                }
+                                InspectorText {
                                     Layout.fillWidth: true
                                     visible: inspectorController.nativeWarning
                                     text: inspectorController.nativeWarning
                                     color: "#e3b74a"
-                                    font.pixelSize: 9
+                                    font.pixelSize: 12
                                     wrapMode: Text.WordWrap
                                 }
                             }
@@ -347,9 +353,9 @@ Item {
                                 anchors.fill: parent
                                 anchors.leftMargin: 14
                                 anchors.rightMargin: 14
-                                Text { text: "ACTION"; color: "#777777"; font.pixelSize: 9; Layout.preferredWidth: 70 }
-                                Text { text: "FILE"; color: "#777777"; font.pixelSize: 9; Layout.fillWidth: true }
-                                Text { text: "REFERENCES"; color: "#777777"; font.pixelSize: 9; Layout.preferredWidth: 76; horizontalAlignment: Text.AlignRight }
+                                InspectorText { text: "ACTION"; color: "#aaaaaa"; font.pixelSize: 11; Layout.preferredWidth: 80 }
+                                InspectorText { text: "FILE"; color: "#aaaaaa"; font.pixelSize: 11; Layout.fillWidth: true }
+                                InspectorText { text: "REFERENCES"; color: "#aaaaaa"; font.pixelSize: 11; Layout.preferredWidth: 94; horizontalAlignment: Text.AlignRight }
                             }
                         }
                         ListView {
@@ -365,21 +371,20 @@ Item {
                                 required property var modelData
                                 required property int index
                                 width: ListView.view.width
-                                height: 36
+                                height: 40
                                 color: index % 2 ? "#1b1b1f" : "#1d1d21"
                                 RowLayout {
                                     anchors.fill: parent
                                     anchors.leftMargin: 14
                                     anchors.rightMargin: 14
-                                    Text {
+                                    InspectorText {
                                         text: referenceRow.modelData.action
                                         color: referenceRow.modelData.action === "Update" ? "#70b18f" : "#e3b74a"
-                                        font.pixelSize: 10
                                         font.weight: Font.Medium
-                                        Layout.preferredWidth: 70
+                                        Layout.preferredWidth: 80
                                     }
-                                    Text { text: referenceRow.modelData.path; color: "#cccccc"; font.pixelSize: 10; Layout.fillWidth: true; elide: Text.ElideMiddle }
-                                    Text { text: referenceRow.modelData.count; color: "#a0a0a0"; font.pixelSize: 10; Layout.preferredWidth: 76; horizontalAlignment: Text.AlignRight }
+                                    InspectorText { text: referenceRow.modelData.path; color: "#eeeeee"; Layout.fillWidth: true; elide: Text.ElideMiddle }
+                                    InspectorText { text: referenceRow.modelData.count; color: "#aaaaaa"; Layout.preferredWidth: 94; horizontalAlignment: Text.AlignRight }
                                 }
                             }
                         }

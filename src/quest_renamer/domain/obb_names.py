@@ -9,7 +9,10 @@ from pathlib import Path
 from quest_renamer.domain.package_ids import is_valid_package_id
 
 OBB_TAG = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]*$")
-PRESERVED_OBB = re.compile(r"^[A-Za-z0-9][A-Za-z0-9 ._-]*\.obb$", re.IGNORECASE)
+# A basename only, not a shell expression. Remote callers must quote it even
+# after validation: legitimate puzzle names contain apostrophes, #, and &.
+PRESERVED_OBB_PATTERN = r"[A-Za-z0-9][A-Za-z0-9 ._'#&-]*\.obb"
+PRESERVED_OBB = re.compile(PRESERVED_OBB_PATTERN, re.IGNORECASE)
 
 
 class ObbNameError(ValueError):
