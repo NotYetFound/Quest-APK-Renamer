@@ -8,7 +8,7 @@ from collections.abc import MutableMapping
 from pathlib import Path
 
 from PySide6.QtCore import QCoreApplication, QTimer, QUrl
-from PySide6.QtGui import QIcon
+from PySide6.QtGui import QFont, QIcon
 from PySide6.QtQml import QQmlApplicationEngine
 from PySide6.QtQuick import QQuickWindow
 from PySide6.QtQuickControls2 import QQuickStyle
@@ -177,6 +177,13 @@ def main() -> int:
         frozen=isinstance(frozen, str),
     )
     app = QApplication(sys.argv)
+    # Use desktop glyph rasterization without snapping horizontal advances.
+    QQuickWindow.setTextRenderType(QQuickWindow.TextRenderType.NativeTextRendering)
+    font = app.font()
+    font.setHintingPreference(QFont.HintingPreference.PreferVerticalHinting)
+    # Grayscale edges also work on scaled displays and non-RGB pixel layouts.
+    font.setStyleStrategy(font.styleStrategy() | QFont.StyleStrategy.NoSubpixelAntialias)
+    app.setFont(font)
     package_root = package_resource_root(
         frozen_root=Path(frozen) if isinstance(frozen, str) else None
     )

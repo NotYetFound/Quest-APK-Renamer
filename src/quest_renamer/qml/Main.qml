@@ -1973,6 +1973,7 @@ ApplicationWindow {
                             }
 
                             ListView {
+                                pixelAligned: true
                                 id: libraryList
                                 objectName: "libraryList"
                                 visible: !libraryController.isEmpty
@@ -2294,6 +2295,7 @@ ApplicationWindow {
                             }
 
                             ListView {
+                                pixelAligned: true
                                 id: bulkList
                                 anchors.fill: parent
                                 anchors.margins: 1

@@ -3,6 +3,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from quest_renamer.domain.models import BundleDraft
 from quest_renamer.infrastructure.managed_outputs import (
     ManagedOutputError,
     inspect_managed_output,
@@ -22,12 +23,27 @@ class ManagedOutputTests(unittest.TestCase):
                         "source": "com.example.game",
                         "output": "com.example.game.dev",
                     },
-                    "apk": {"name": "com.example.game.dev.apk"},
+                    "apk": {"name": "com.example.game.dev.apk", "size": 3},
+                    "obbs": [],
+                    "extra_files": [],
                 }
             ),
             encoding="utf-8",
         )
         return output
+
+    def test_install_cleanup_requires_matching_report_and_no_unrelated_entries(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            output = self._output(Path(temporary))
+            apk = output / "com.example.game.dev.apk"
+            installed = BundleDraft(output, apk, package_name=apk.stem)
+            inspect_managed_output(output, installed=installed)
+            (output / "notes.txt").touch()
+            with self.assertRaisesRegex(ManagedOutputError, "notes.txt"):
+                inspect_managed_output(output, installed=installed)
+            (output / "quest-renamer-report.json").write_text("{}")
+            with self.assertRaisesRegex(ManagedOutputError, "not created"):
+                inspect_managed_output(output, installed=installed)
 
     def test_accepts_only_a_complete_app_created_output(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:

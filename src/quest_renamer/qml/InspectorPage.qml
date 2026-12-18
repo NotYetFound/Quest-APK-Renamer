@@ -292,6 +292,7 @@ Item {
                             }
                         }
                         ListView {
+                            pixelAligned: true
                             Layout.fillWidth: true
                             Layout.fillHeight: true
                             clip: true
@@ -359,6 +360,7 @@ Item {
                             }
                         }
                         ListView {
+                            pixelAligned: true
                             Layout.fillWidth: true
                             Layout.fillHeight: true
                             clip: true

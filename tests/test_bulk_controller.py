@@ -10,6 +10,7 @@ from quest_renamer.domain.analysis import ApkAnalysis
 from quest_renamer.domain.build import BuildError, BuildResult, PackageRewriteReport
 from quest_renamer.domain.installation import BundleInstallError, BundleInstallResult
 from quest_renamer.domain.models import BuildRequest, BundleDraft, DeviceSnapshot
+from quest_renamer.domain.operations import CancellationToken
 from quest_renamer.infrastructure.local_bundles import LocalBundleInspector
 from quest_renamer.infrastructure.settings_store import JsonSettingsStore
 from quest_renamer.presentation.bulk_controller import BulkController
@@ -64,6 +65,66 @@ class SelectiveInstaller:
 
 
 class BulkControllerTests(unittest.TestCase):
+    def test_scan_parent_recognizes_uppercase_apk_in_root(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            game = root / "Game"
+            self._game(game, "com.example.game")
+            (game / "game.apk").rename(game / "OTHER.APK")
+            controller = self._controller(root)
+            controller._add_worker((game,), True)
+            self.assertEqual(controller.count, 1)
+
+    def test_shared_folder_queues_each_apk_once_and_never_trashes_parent(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            game = root / "Game"
+            self._game(game, "com.example.game")
+            first = game / "game.apk"
+            second = game / "second.apk"
+            second.touch()
+            (game / "quest-renamer-report.json").write_text("{}")
+            controller = self._controller(root)
+            controller._add_worker((first, second, first), False)
+            entries = controller._model.entries()
+            self.assertEqual([item.source.apk for item in entries], [first, second])
+            controller.setCleanupAfterInstall(True)
+            with patch.object(controller, "_move_to_trash") as trash:
+                controller._install_worker(entries, CancellationToken(), "QUEST123")
+                trash.assert_not_called()
+            self.assertIn("2 succeeded", controller.overviewText)
+
+    def test_switching_headsets_before_or_during_install_stops_queue(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            self._game(root / "One", "com.example.one")
+            self._game(root / "Two", "com.example.two")
+            for installed in (0, 1):
+                installer = SelectiveInstaller()
+                controller = self._controller(root, installer=installer)
+                controller._add_worker((root / "One", root / "Two"), False)
+                snapshots = [DeviceSnapshot(True, serial="A")] * (1 + installed)
+                snapshots.append(DeviceSnapshot(True, serial="B"))
+                with patch.object(controller, "_device_snapshot", side_effect=snapshots):
+                    controller.requestInstall()
+                    controller.confirmOperation()
+                    self._wait_until(lambda current=controller: current.hasOverview)
+                self.assertEqual(installer.packages, ["com.example.one"][:installed])
+                self.assertEqual(controller._model.entries()[1].status, "Skipped")
+
+    def test_output_failure_counts_in_summary(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            self._game(root / "Game", "com.example.game")
+            controller = self._controller(root)
+            controller._add_worker((root / "Game",), False)
+            with patch.object(
+                controller, "_unique_output", side_effect=PermissionError("denied")
+            ):
+                controller._build_worker(controller._model.entries(), CancellationToken(), {})
+            self.assertIn("0 succeeded • 1 failed", controller.overviewText)
+            self.assertIn("denied", controller.overviewText)
+
     def test_bulk_scan_counts_hdog_data_without_obbs_or_ui_thread_scanning(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)

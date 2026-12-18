@@ -4,6 +4,32 @@ All notable changes to Quest APK Renamer are recorded here.
 
 ## [Unreleased]
 
+## [1.5.6] - 2026-12-18
+
+### Fixed
+
+- Repair stale Firebase, FileProvider, and AndroidX startup addresses left by
+  previous renames, along with matching literal references in code and resources.
+  This helps renamed apps install alongside the original (#47).
+- Keep install confirmations, retries and Library updates tied to the original
+  headset. Check replacement files before uninstalling and prevent a failed
+  install from triggering cleanup of the wrong game later.
+- Preserve identical sibling OBBs during retries and recheck file contents
+  between installs even when sizes and timestamps haven't changed.
+- Keep Library selections visible after a filtered refresh, recognize uppercase
+  APKs in bulk parent scans, and clear outdated update banners.
+- Handle unreadable build recovery records and damaged signing backup markers
+  without blocking startup or losing the current signing identity.
+- Queue distinct APKs from the same folder, count output-folder errors in
+  bulk summaries, and stop the queue if the selected headset changes.
+- Keep folders containing unrelated files or links during automatic cleanup.
+  Bulk cleanup only moves verified outputs built in the current queue to Trash.
+
+### Changed
+
+- Use native text rendering and pixel-aligned scrolling without changing the layout.
+- Add version 1.5.6 to the bug-report template.
+
 ## [1.5.5] - 2026-12-03
 
 ### Fixed

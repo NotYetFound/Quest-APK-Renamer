@@ -29,6 +29,7 @@ from quest_renamer.domain.models import BuildRequest, BundleDraft, DeviceSnapsho
 from quest_renamer.domain.operations import CancellationToken, OperationCancelled
 from quest_renamer.infrastructure.desktop_open import open_local_path
 from quest_renamer.infrastructure.local_bundles import BundleSelectionError
+from quest_renamer.infrastructure.managed_outputs import inspect_managed_output
 from quest_renamer.infrastructure.older_firmware_patch import PATCH_ID
 from quest_renamer.infrastructure.settings_store import JsonSettingsStore
 from quest_renamer.presentation.shared import write_system_clipboard
@@ -244,6 +245,7 @@ class BulkController(QObject):
         self._status = "Add several APKs or game folders to begin."
         self._progress = 0.0
         self._pending_mode = ""
+        self._pending_serial = ""
         self._token: CancellationToken | None = None
         self._overview_title = ""
         self._overview_text = ""
@@ -511,11 +513,12 @@ class BulkController(QObject):
                 "installed unchanged under the original package ID."
             )
         cleanup_note = (
-            " Verified local output folders will then move to Trash."
+            " Only verified outputs built in this queue will move to Trash."
             if self._cleanup_after_install
             else " Local folders will be kept."
         )
         self._pending_mode = "install"
+        self._pending_serial = device.serial
         self.confirmationRequested.emit(
             "install",
             "Install the queued games?",
@@ -563,12 +566,17 @@ class BulkController(QObject):
         if scan_parent:
             parent = roots[0]
             try:
-                direct_apks = tuple(parent.glob("*.apk"))
+                children = list(parent.iterdir())
+                direct_apks = any(
+                    path.suffix.lower() == ".apk" and path.is_file() for path in children
+                )
                 candidates = (
                     [parent]
                     if direct_apks
-                    else [path for path in sorted(parent.iterdir()) if path.is_dir()]
+                    else [path for path in sorted(children) if path.is_dir()]
                 )
+                if not candidates:
+                    errors.append(f"{parent.name}: no APKs or game folders found.")
             except OSError as exc:
                 errors.append(str(exc))
         else:
@@ -628,15 +636,18 @@ class BulkController(QObject):
         entries = tuple(item for item in entry_values if isinstance(item, BulkEntry))
         errors = tuple(str(item) for item in error_values)
         existing = {item.source.root.resolve() for item in self._model.entries()}
+        apks = {item.source.apk.resolve() for item in self._model.entries()}
         additions: list[BulkEntry] = []
         for entry in entries:
             root = entry.source.root.resolve()
-            if root in existing:
+            apk = entry.source.apk.resolve()
+            if apk in apks:
                 continue
             if any(root in other.parents or other in root.parents for other in existing):
                 errors += (f"{root.name}: nested queue folders are not allowed.",)
                 continue
             existing.add(root)
+            apks.add(apk)
             additions.append(entry)
         count = self._model.append_many(additions)
         self._adding = False
@@ -674,7 +685,10 @@ class BulkController(QObject):
                 entry.target_package: self._signing_identity(entry.target_package)
                 for entry in entries
             }
-        args = (entries, self._token, identities) if mode == "build" else (entries, self._token)
+        args = (
+            (entries, self._token, identities)
+            if mode == "build" else (entries, self._token, self._pending_serial)
+        )
         threading.Thread(target=target, args=args, daemon=True).start()
 
     def _build_worker(
@@ -705,6 +719,8 @@ class BulkController(QObject):
                 )
             except OSError as exc:
                 # A bad output location must fail this item, not abandon the queue.
+                failures += 1
+                details.append(f"{entry.source.root.name}: Output folder unavailable: {exc}")
                 self.itemReady.emit(
                     row,
                     replace(
@@ -815,6 +831,7 @@ class BulkController(QObject):
         self,
         entries: tuple[BulkEntry, ...],
         token: CancellationToken,
+        serial: str,
     ) -> None:
         rows = [(row, item) for row, item in enumerate(entries) if not item.installed]
         successes = 0
@@ -828,16 +845,20 @@ class BulkController(QObject):
             # Re-read the headset state for every game; a disconnect mid-queue must
             # stop cleanly instead of failing each remaining entry in turn.
             device = self._device_snapshot()
-            if not device.connected or not device.serial:
+            if not device.connected or not serial or device.serial != serial:
+                reason = (
+                    "Selected Quest changed" if device.connected and device.serial
+                    else "Quest disconnected"
+                )
                 failures += len(rows) - position
-                details.append("Quest disconnected; remaining games were skipped.")
+                details.append(f"{reason}; remaining games were skipped.")
                 for skipped_row, skipped in rows[position:]:
                     self.itemReady.emit(
                         skipped_row,
                         replace(
                             skipped,
                             status="Skipped",
-                            detail="Quest disconnected before this game was installed",
+                            detail=f"{reason} before this game was installed",
                             tone="warning",
                         ),
                     )
@@ -874,20 +895,22 @@ class BulkController(QObject):
 
                 result = self._bundle_installer.install_bundle(
                     entry.bundle,
-                    device.serial,
+                    serial,
                     token=token,
                     progress=progress,
                     log=log_install,
                     allow_existing=True,
                 )
-                self.libraryInstallReady.emit((entry.bundle, result, device.serial))
+                if not result.package_verified:
+                    raise RuntimeError("The installed package could not be verified.")
+                self.libraryInstallReady.emit((entry.bundle, result, serial))
                 cleanup_detail = ""
                 tone = "success"
-                if self._cleanup_after_install:
+                if self._cleanup_after_install and entry.built:
                     try:
                         self._cleanup_installed_bundle(entry.bundle)
                         cleanup_detail = " • local folder moved to Trash"
-                    except OSError as exc:
+                    except (OSError, ValueError) as exc:
                         cleanup_detail = f" • local folder kept: {exc}"
                         tone = "warning"
                 self.itemReady.emit(
@@ -1007,17 +1030,10 @@ class BulkController(QObject):
         self.activityMessage.emit(f"{self._overview_title}: {summary}")
 
     def _cleanup_installed_bundle(self, bundle: BundleDraft) -> None:
-        root = bundle.root.resolve()
-        if (
-            self._move_to_trash is None
-            or root == Path.home().resolve()
-            or root.parent == root
-            or bundle.apk.parent.resolve() != root
-            or not bundle.apk.is_file()
-            or not (root / "quest-renamer-report.json").is_file()
-        ):
-            raise OSError("not a safe app-created output")
-        self._move_to_trash(root)
+        if self._move_to_trash is None:
+            raise OSError("Trash is unavailable")
+        output = inspect_managed_output(bundle.root, installed=bundle)
+        self._move_to_trash(output.root)
 
     def _bundle_from_result(self, entry: BulkEntry, result: BuildResult) -> BundleDraft:
         return BundleDraft(

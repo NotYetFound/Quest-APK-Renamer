@@ -58,6 +58,25 @@ class UpdateControllerTests(unittest.TestCase):
         self.assertFalse(controller.bannerVisible)
         self.assertEqual(dismissed, ["v1.5.0"])
 
+    def test_no_compatible_release_clears_previous_banner(self) -> None:
+        current = ReleaseVersion(1, 4, 0)
+        latest = ReleaseInfo(
+            "v1.5.0", "1.5", "https://example.invalid", ReleaseVersion(1, 5, 0)
+        )
+        checker = FakeChecker(ReleaseCheckResult(current, latest))
+        controller = UpdateController(
+            checker, current_version="1.4.0", preferences=lambda: (True, ""),
+            save_dismissal=lambda _: None,
+        )
+        controller.checkNow()
+        self._wait(controller)
+        self.assertTrue(controller.bannerVisible)
+        checker.result = ReleaseCheckResult(current)
+        controller.checkNow()
+        self._wait(controller)
+        self.assertFalse(controller.bannerVisible)
+        self.assertFalse(controller.hasUpdate)
+
     def test_disabled_automatic_check_does_not_access_network(self) -> None:
         checker = FakeChecker(ReleaseCheckResult(ReleaseVersion(1, 4, 0)))
         controller = UpdateController(

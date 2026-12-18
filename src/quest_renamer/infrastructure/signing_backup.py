@@ -299,12 +299,14 @@ class SigningIdentityManager:
             return False
         try:
             payload = json.loads(self.marker.read_text(encoding="utf-8"))
+            if not isinstance(payload, dict):
+                return False
             return bool(
                 payload.get("keystore_sha256") == _sha256(self.keystore)
                 and payload.get("metadata_sha256") == _sha256(self.metadata)
                 and payload.get("lineage_sha256", {}) == _lineage_hashes(self.root)
             )
-        except (OSError, json.JSONDecodeError):
+        except (OSError, ValueError):
             return False
 
     @staticmethod
@@ -314,9 +316,9 @@ class SigningIdentityManager:
             raise SigningBackupError("The selected folder is not a complete key backup.")
         try:
             payload = json.loads(manifest.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError) as exc:
+        except (OSError, ValueError) as exc:
             raise SigningBackupError(f"The backup manifest is invalid: {exc}") from exc
-        if payload.get("format") not in {1, 2}:
+        if not isinstance(payload, dict) or payload.get("format") not in (1, 2):
             raise SigningBackupError("The signing-key backup format is not supported.")
         expected_key = payload.get("keystore_sha256")
         expected_metadata = payload.get("metadata_sha256")

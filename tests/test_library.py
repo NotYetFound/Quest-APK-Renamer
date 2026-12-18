@@ -71,7 +71,13 @@ class LibraryTests(unittest.TestCase):
             library.setSearchQuery("com.studio.chess")
             self.assertEqual(library.selectedId, "")
             self.assertEqual([row["gameName"] for row in library.rows], ["Chess"])
+            library.refresh()
+            self._wait_for_library(library)
+            self.assertEqual(library.selectedId, "com.studio.chess")
             library.setSearchQuery("not installed")
+            library.refresh()
+            self._wait_for_library(library)
+            self.assertEqual(library.selectedId, "")
             self.assertEqual(library.rows, [])
             self.assertEqual(library.count, 2)
             library.setSearchQuery(" ")
@@ -403,6 +409,23 @@ class LibraryTests(unittest.TestCase):
             self.assertEqual(profile.original_package, "com.example.game")
             self.assertEqual(identities.saved[0][1].signing_keystore, str(key))
             self.assertEqual(store.load(), ())
+
+    def test_install_from_previous_headset_does_not_change_current_inventory(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            library = LibraryController(
+                GameLibraryStore(root / "library.json"), signing_root=root / "signing"
+            )
+            library.setDevice(DeviceSnapshot(True, serial="B"))
+            apk = root / "game.apk"
+            apk.touch()
+            library.record_install(
+                BundleDraft(root, apk, package_name="com.example.game"),
+                BundleInstallResult("com.example.game", apk, (), True),
+                "A",
+            )
+            self.assertEqual(library.rows, [])
+            self.assertEqual(library.selectedId, "")
 
     def test_direct_install_updates_live_inventory_without_polluting_key_vault(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -49,7 +50,7 @@ def read_build_recovery(record_path: Path) -> BuildRecovery | None:
         staging = raw_staging.resolve()
         source = Path(str(payload["source"])).resolve(strict=False)
         output = Path(str(payload["output"])).resolve(strict=False)
-    except (KeyError, OSError, json.JSONDecodeError):
+    except (KeyError, OSError, ValueError, RuntimeError):
         return None
     if (
         ".staging-" not in staging.name
@@ -58,7 +59,9 @@ def read_build_recovery(record_path: Path) -> BuildRecovery | None:
         or staging.is_symlink()
     ):
         if not staging.exists():
-            record_path.unlink(missing_ok=True)
+            # A read-only stale pointer must not block startup.
+            with suppress(OSError):
+                record_path.unlink(missing_ok=True)
         return None
     return BuildRecovery(staging, source, output)
 

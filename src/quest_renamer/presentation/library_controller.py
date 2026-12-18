@@ -150,7 +150,13 @@ class LibraryController(QObject):
         self.searchChanged.emit()
         self.rowsChanged.emit()
 
-    def _emit_rows(self) -> None:
+    def _emit_rows(self, *, select_first: bool = False) -> None:
+        if select_first or (self._selected_package and self._search_query.strip()):
+            visible = self._visible_rows()
+            if not any(row["id"] == self._selected_package for row in visible):
+                self._selected_package = (
+                    str(visible[0]["id"]) if select_first and visible else ""
+                )
         self.rowsChanged.emit()
         self.changed.emit()
 
@@ -432,13 +438,11 @@ class LibraryController(QObject):
             self._rebuild_profiles()
             self._refresh_app_cache()
             self._loaded_serial = serial
-            if self.installed_app(self._selected_package) is None:
-                self._selected_package = self._apps[0].package_name if self._apps else ""
             self.activityMessage.emit(
                 f"Library refreshed: {len(self._apps)} user-installed app"
                 f"{'s' if len(self._apps) != 1 else ''} found on {self.deviceLabel}."
             )
-        self._emit_rows()
+        self._emit_rows(select_first=not error)
 
     @Slot()
     def openKeyFolder(self) -> None:
@@ -813,6 +817,13 @@ class LibraryController(QObject):
         *,
         original_package: str = "",
     ) -> GameProfile | None:
+        if self._connected and serial != self._device_serial:
+            # Never borrow the newly selected headset's identity or change its
+            # inventory when a previous install finishes in the background.
+            pending = self._pending_profile_for_bundle(bundle, result.package_name)
+            if pending is not None:
+                self._store_identity_on_quest(pending, serial)
+            return None
         current = next(iter(self._profiles_by_target.get(result.package_name, ())), None)
         if current is None:
             current = self._pending_profile_for_bundle(bundle, result.package_name)

@@ -8,6 +8,16 @@ from quest_renamer.infrastructure.signing_backup import SigningIdentityManager
 
 
 class SigningBackupTests(unittest.TestCase):
+    def test_damaged_marker_recommends_backup_without_invalidating_key(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            signing = Path(temporary) / "signing"
+            self._identity(signing)
+            manager = SigningIdentityManager(signing)
+            for damaged in (b"[]", b"null", b"\xff"):
+                manager.marker.write_bytes(damaged)
+                self.assertTrue(manager.state().complete)
+                self.assertFalse(manager.state().backed_up)
+
     def _identity(self, root: Path, value: bytes = b"key") -> None:
         root.mkdir(parents=True)
         (root / "quest-renamer.p12").write_bytes(value)

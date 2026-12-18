@@ -1,4 +1,5 @@
 import hashlib
+import os
 import shlex
 import tempfile
 import unittest
@@ -622,28 +623,42 @@ class AdbInstallerTests(unittest.TestCase):
             self.assertEqual(runner.remote[remote_path], b"new-data")
             self.assertFalse(any(".qar-" in path for path in runner.remote))
 
-    def test_local_obb_hash_is_reused_until_the_file_changes(self) -> None:
-        with tempfile.TemporaryDirectory() as temporary:
-            obb = Path(temporary) / "main.1.com.example.game.obb"
-            obb.write_bytes(b"first OBB payload")
-            installer = AdbApkInstaller()
-            token = CancellationToken()
-
-            with patch(
-                "quest_renamer.infrastructure.adb_installer.hashlib.sha256",
-                wraps=hashlib.sha256,
-            ) as sha256:
-                first = installer._local_sha256(obb, token)
-                second = installer._local_sha256(obb, token)
-                obb.write_bytes(b"a different and longer OBB payload")
-                changed = installer._local_sha256(obb, token)
-
-            self.assertEqual(first, second)
-            self.assertNotEqual(first, changed)
-            self.assertEqual(sha256.call_count, 2)
-
 
 class InstallSafetyTests(unittest.TestCase):
+    def test_same_size_and_timestamp_do_not_hide_new_obb_contents(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            adb, obbs = self._bundle_files(root, "main.1.com.example.game.obb")
+            obb = obbs[0]
+            remote = f"/sdcard/Android/obb/com.example.game/{obb.name}"
+            runner = MemoryQuestRunner({})
+            installer = AdbApkInstaller(runner=runner)  # type: ignore[arg-type]
+            bundle = BundleDraft(root, root / "game.apk", obbs, package_name="com.example.game")
+            with patch.dict("os.environ", {"QAR_ADB": str(adb)}):
+                installer.install_bundle(bundle, "A", allow_existing=True)
+                info = obb.stat()
+                obb.write_bytes(b"x" * info.st_size)
+                os.utime(obb, ns=(info.st_atime_ns, info.st_mtime_ns))
+                installer.install_bundle(bundle, "A", allow_existing=True)
+            self.assertEqual(runner.remote[remote], obb.read_bytes())
+
+    def test_retry_never_moves_an_identical_required_sibling(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            names = ("main.1.com.example.game.obb", "patch.1.com.example.game.obb")
+            adb, obbs = self._bundle_files(root, *names)
+            remote = "/sdcard/Android/obb/com.example.game/"
+            data = obbs[0].read_bytes()
+            obbs[1].write_bytes(data)
+            runner = MemoryQuestRunner({remote + names[1]: data})
+            installer = AdbApkInstaller(runner=runner)  # type: ignore[arg-type]
+            bundle = BundleDraft(
+                root, root / "game.apk", obbs[:1], package_name="com.example.game"
+            )
+            with patch.dict("os.environ", {"QAR_ADB": str(adb)}):
+                installer.retry_obbs(bundle, "A", keep_obb_names=names)
+            self.assertEqual(runner.remote, {remote + name: data for name in names})
+
     def _bundle_files(self, root: Path, *obb_names: str) -> tuple[Path, tuple[Path, ...]]:
         adb = root / "adb"
         adb.touch()

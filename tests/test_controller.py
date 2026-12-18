@@ -5,7 +5,7 @@ import threading
 import time
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from PySide6.QtCore import QCoreApplication, QUrl
 
@@ -65,7 +65,12 @@ class ImmediateBuilder:
         report = output / "quest-renamer-report.json"
         apk.write_bytes(b"signed")
         manifest.touch()
-        report.touch()
+        report.write_text(json.dumps({
+            "application": {"name": "Quest APK Renamer"},
+            "packages": {"output": request.package_name},  # type: ignore[union-attr]
+            "apk": {"name": apk.name, "size": apk.stat().st_size},
+            "obbs": [], "extra_files": [],
+        }))
         return BuildResult(
             output,
             apk,
@@ -723,6 +728,88 @@ class ControllerTests(unittest.TestCase):
             self.assertTrue(saved.delete_source_after_install)
             self.assertTrue(saved.copy_obbs)
             self.assertEqual(controller.outputFolder, str(source.resolve()))
+
+    def _install_fixture(self, root: Path) -> tuple[AppController, Mock, BundleDraft]:
+        installer = Mock()
+        controller = AppController(
+            bundle_installer=installer,
+            paths=AppPaths(data=root / "data", cache=root / "cache"),
+        )
+        controller._apply_device_snapshot(DeviceSnapshot(True, serial="A"))
+        folder = root / "first"
+        folder.mkdir()
+        apk = folder / "game.apk"
+        apk.write_bytes(b"apk")
+        obb = folder / "main.1.com.example.first.obb"
+        obb.write_bytes(b"obb")
+        return controller, installer, BundleDraft(
+            folder, apk, (obb,), package_name="com.example.first"
+        )
+
+    def test_replacement_confirmation_cannot_follow_a_headset_switch(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            controller, installer, bundle = self._install_fixture(Path(temporary))
+            installer.install_bundle.side_effect = BundleInstallError(
+                "INSTALL_FAILED_UPDATE_INCOMPATIBLE"
+            )
+            controller._start_bundle_install(bundle)
+            self._wait_until(lambda: controller._uninstall_candidate is not None)
+            controller._apply_device_snapshot(DeviceSnapshot(True, serial="B"))
+            controller.confirmUninstallAndReinstall()
+            self._wait_until(lambda: not controller.isBusy)
+            installer.uninstall_package.assert_not_called()
+            self.assertIn("Quest changed", controller.notice)
+
+    def test_missing_replacement_files_never_trigger_uninstall(self) -> None:
+        for missing in ("apk", "obb"):
+            with self.subTest(missing=missing), tempfile.TemporaryDirectory() as temporary:
+                controller, installer, bundle = self._install_fixture(Path(temporary))
+                installer.install_bundle.side_effect = BundleInstallError(
+                    "INSTALL_FAILED_VERSION_DOWNGRADE"
+                )
+                controller._start_bundle_install(bundle)
+                self._wait_until(lambda c=controller: c._uninstall_candidate is not None)
+                (bundle.apk if missing == "apk" else bundle.obbs[0]).unlink()
+                controller.confirmUninstallAndReinstall()
+                self._wait_until(lambda c=controller: not c.isBusy)
+                installer.uninstall_package.assert_not_called()
+                self.assertIn("missing", controller.notice)
+
+    def test_new_install_does_not_clean_up_a_previous_failed_game(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            controller, installer, first = self._install_fixture(root)
+            folder = root / "second"
+            folder.mkdir()
+            apk = folder / "game.apk"
+            apk.write_bytes(b"second")
+            second = BundleDraft(folder, apk, package_name="com.example.second")
+            installer.install_bundle.side_effect = [
+                BundleInstallError("failed", failed_obbs=first.obbs, apk_installed=True),
+                BundleInstallResult(second.package_name, apk, (), True),
+            ]
+            with patch.object(controller, "_delete_source_after_verified_install") as cleanup:
+                controller._start_bundle_install(first)
+                self._wait_until(lambda: controller.canRetryObbs)
+                controller._start_bundle_install(second)
+                self._wait_until(lambda: cleanup.called)
+                self.assertEqual(cleanup.call_args.args[0].root, folder)
+                self.assertFalse(controller.canRetryObbs)
+
+    def test_completed_install_records_original_serial_after_switch(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            controller, installer, bundle = self._install_fixture(Path(temporary))
+            library = Mock()
+            library.profile_for_target.return_value = None
+            library.record_install.return_value = None
+            controller._library_controller = library
+            installer.install_bundle.return_value = BundleInstallResult(
+                bundle.package_name, bundle.apk, (), True
+            )
+            controller._start_bundle_install(bundle)
+            controller._apply_device_snapshot(DeviceSnapshot(True, serial="B"))
+            self._wait_until(lambda: library.record_install.called)
+            self.assertEqual(library.record_install.call_args.args[2], "A")
 
     def test_failed_obb_transfer_can_retry_without_starting_a_new_install(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:

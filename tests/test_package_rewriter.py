@@ -12,6 +12,132 @@ from quest_renamer.infrastructure.reference_scanner import (
 
 
 class PackageRewriterTests(unittest.TestCase):
+    def test_stale_provider_authorities_and_exact_internal_references(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            old = "com.mrf.odders.phapeit"
+            new = "com.mr.mrf.odders.phapeit"
+            stale = "com.odders.shapeit.firebaseinitprovider"
+            target = new + ".firebaseinitprovider"
+            manifest = root / "AndroidManifest.xml"
+            manifest.write_text(
+                f'<manifest package="{old}">'
+                f'<queries><provider android:authorities="{stale}"/></queries>'
+                '<application><!-- <provider android:authorities="other.app.fileprovider"/> -->'
+                f'<meta-data android:name="authority" android:value="{stale}"/>'
+                f'<provider android:name="com.google.firebase.provider.FirebaseInitProvider" '
+                f'android:authorities="{stale};{old}.files"/>'
+                "<provider android:authorities = 'com.odders.shapeit.fileprovider'/>"
+                '<provider android:authorities="@string/dynamic_authority"/>'
+                '</application></manifest>', encoding="utf-8",
+            )
+            smali = root / "smali_classes2" / "Main.smali"
+            smali.parent.mkdir()
+            smali.write_text(
+                f'const-string v0, "{stale}"\n'
+                f'const-string/jumbo v1, "content://{stale}/items"\n'
+                f'const-string v2, "{stale}.external"\n'
+                f'const-string v3, "https://{stale}/items"\n'
+                'const-string v4, "other.app.fileprovider"\n',
+                encoding="utf-8",
+            )
+            xml = root / "res" / "values" / "strings.xml"
+            xml.parent.mkdir(parents=True)
+            xml.write_text(
+                '<resources><string name="files">com.odders.shapeit.fileprovider</string>'
+                '</resources>', encoding="utf-8",
+            )
+            replace_package_references(root, old, new, token=CancellationToken())
+            text = manifest.read_text(encoding="utf-8")
+            self.assertIn(f'android:authorities="{target};{new}.files"', text)
+            self.assertIn(f'android:value="{target}"', text)
+            self.assertIn(f"android:authorities = '{new}.fileprovider'", text)
+            self.assertIn(f'<queries><provider android:authorities="{stale}"', text)
+            self.assertIn(
+                'android:name="com.google.firebase.provider.FirebaseInitProvider"', text
+            )
+            self.assertIn('android:authorities="@string/dynamic_authority"', text)
+            self.assertIn(f">{new}.fileprovider</string>", xml.read_text(encoding="utf-8"))
+            code = smali.read_text(encoding="utf-8")
+            self.assertIn(f'"{target}"', code)
+            self.assertIn(f'"content://{target}/items"', code)
+            self.assertIn(f'"{stale}.external"', code)
+            self.assertIn(f'"https://{stale}/items"', code)
+            self.assertIn('"other.app.fileprovider"', code)
+
+    def test_provider_queries_and_unrelated_authorities_are_not_owned(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            manifest = root / "AndroidManifest.xml"
+            declarations = (
+                '<queries><provider android:authorities="com.example.game.fileprovider"/>'
+                '<provider android:authorities="${applicationId}.lookup"/></queries>'
+                '<application><provider android:authorities="org.other.public.data"/>'
+                '<provider android:authorities="com.example.game.mr.fileprovider"/>'
+                '</application>'
+            )
+            manifest.write_text(
+                '<manifest package="com.example.game">' + declarations + '</manifest>',
+                encoding="utf-8",
+            )
+            replace_package_references(
+                root, "com.example.game", "com.renamed.game", token=CancellationToken()
+            )
+            self.assertIn(
+                declarations.replace("com.example.game.mr.", "com.renamed.game.mr."),
+                manifest.read_text(encoding="utf-8"),
+            )
+
+    def test_distinct_sdk_file_providers_keep_their_own_addresses(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            manifest = root / "AndroidManifest.xml"
+            providers = (
+                '<provider android:authorities="org.vendor.one.fileprovider"/>'
+                '<provider android:authorities="org.vendor.two.fileprovider"/>'
+            )
+            manifest.write_text(
+                f'<manifest package="com.example.game"><application>{providers}'
+                '</application></manifest>', encoding="utf-8",
+            )
+            replace_package_references(
+                root, "com.example.game", "com.renamed.game", token=CancellationToken()
+            )
+            self.assertIn(providers, manifest.read_text(encoding="utf-8"))
+
+    def test_stale_provider_collision_stops_instead_of_merging_addresses(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            (root / "AndroidManifest.xml").write_text(
+                '<manifest package="com.example.game"><application>'
+                '<provider android:authorities="com.previous.game.fileprovider"/>'
+                '<provider android:name="com.google.firebase.provider.FirebaseInitProvider" '
+                'android:authorities="com.previous.game.firebaseinitprovider"/>'
+                '<provider android:authorities="com.example.game.fileprovider"/>'
+                '</application></manifest>', encoding="utf-8",
+            )
+            with self.assertRaisesRegex(ValueError, "Multiple provider authorities"):
+                replace_package_references(
+                    root, "com.example.game", "com.renamed.game", token=CancellationToken()
+                )
+
+    def test_placeholder_does_not_get_a_second_suffix_when_target_extends_source(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            manifest = root / "AndroidManifest.xml"
+            manifest.write_text(
+                '<manifest package="com.example.game"><application>'
+                '<provider android:authorities="${applicationId}.firebaseinitprovider"/>'
+                '</application></manifest>', encoding="utf-8",
+            )
+            replace_package_references(
+                root, "com.example.game", "com.example.game.mr", token=CancellationToken()
+            )
+            self.assertIn(
+                'android:authorities="com.example.game.mr.firebaseinitprovider"',
+                manifest.read_text(encoding="utf-8"),
+            )
+
     def test_only_identity_references_in_technical_files_are_changed(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             decoded = Path(temporary)

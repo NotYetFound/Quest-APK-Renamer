@@ -46,6 +46,7 @@ _PARENT_ACTIVITY_NAMES = {"android.support.PARENT_ACTIVITY", "androidx.core.PARE
 _VALUE_ATTRIBUTE = re.compile(r'(\bandroid:value=")([^"]*)(")')
 # Values that name *other* packages or classes and must never be rewritten.
 _QUERIES_BLOCK = re.compile(r"<queries\b.*?</queries>", re.DOTALL)
+_QUERY_AUTHORITY = re.compile(r"""(\bandroid:authorities\s*=\s*["'])([^"']*)(["'])""")
 _PACKAGE_NAME_ELEMENT = re.compile(r'(<package\b[^>]*\bandroid:name=")([^"]*)(")')
 _TARGET_PACKAGE = re.compile(r'(\bandroid:targetPackage=")([^"]*)(")')
 _PLACEHOLDER = re.compile(rb"\x00(\d+)\x00")
@@ -53,7 +54,7 @@ _PLACEHOLDER = re.compile(rb"\x00(\d+)\x00")
 # so the original and the renamed copy would claim the same provider authority.
 _GRADLE_ID_PLACEHOLDER = re.compile(r"\$\{(?:applicationId|packageName)\}")
 _MANIFEST_TOKEN = re.compile(
-    r'<!--.*?-->|<!\[CDATA\[.*?\]\]>|<(?P<tag>[\w:.-]+)(?=[\s/>])'
+    r'<!--.*?-->|<!\[CDATA\[.*?\]\]>|<(?P<tag>/?[\w:.-]+)(?=[\s/>])'
     r'(?P<attributes>(?:[^"\'<>]|"[^"]*"|\'[^\']*\')*)>',
     re.DOTALL,
 )
@@ -64,26 +65,128 @@ _MANIFEST_ATTRIBUTE = re.compile(
 )
 
 
-def resolve_provider_authority_placeholders(text: str, package: str) -> tuple[str, int]:
-    """Resolve only provider authority values, leaving other manifest text intact."""
+# These authorities conventionally follow the application ID. Arbitrary public
+# authorities can be external contracts, so don't invent new names for them.
+_PROVIDER_SUFFIXES = {
+    "firebaseinitprovider", "fileprovider", "androidx-startup", "androidxstartup",
+}
+
+
+def _provider_app_ids(text: str) -> set[str]:
+    """Only app-wide initialization providers give evidence of a former app ID."""
+    anchors = {
+        "com.google.firebase.provider.FirebaseInitProvider": {"firebaseinitprovider"},
+        "androidx.startup.InitializationProvider": {"androidx-startup", "androidxstartup"},
+    }
+    ids: set[str] = set()
+    in_application = False
+    for match in _MANIFEST_TOKEN.finditer(text):
+        if match["tag"] == "application":
+            in_application = not match[0].endswith("/>")
+        elif match["tag"] == "/application":
+            in_application = False
+        elif in_application and match["tag"] == "provider":
+            attrs = {
+                a["name"]: a["value"]
+                for a in _MANIFEST_ATTRIBUTE.finditer(match["attributes"])
+            }
+            suffixes = anchors.get(attrs.get("android:name", ""))
+            if suffixes:
+                for authority in attrs.get("android:authorities", "").split(";"):
+                    prefix, _, suffix = authority.strip().rpartition(".")
+                    if suffix in suffixes and is_valid_package_id(prefix):
+                        ids.add(prefix)
+    return ids
+
+
+def _provider_authorities(
+    text: str, package: str, *, repair_stale: bool
+) -> tuple[str, int, dict[bytes, bytes]]:
+    """After the normal package rewrite, repair only application provider declarations."""
     resolved = 0
+    in_application = False
+    aliases: dict[bytes, bytes] = {}
+    claimed: dict[str, str] = {}
+    app_ids = _provider_app_ids(text) if repair_stale else set()
 
     def resolve_attribute(match: re.Match[str]) -> str:
         nonlocal resolved
         if match["name"] != "android:authorities":
             return match[0]
-        value, count = _GRADLE_ID_PLACEHOLDER.subn(package, match["value"])
-        resolved += count
-        return match["prefix"] + value + match["quote"]
+        parts = match["value"].split(";")
+        for index, part in enumerate(parts):
+            original = part.strip()
+            value, count = _GRADLE_ID_PLACEHOLDER.subn(package, original)
+            resolved += count
+            prefix, _, suffix = value.rpartition(".")
+            if (
+                not count and suffix in _PROVIDER_SUFFIXES
+                and prefix in app_ids and not value.startswith(package + ".")
+            ):
+                value = f"{package}.{suffix}"
+                aliases[original.encode()] = value.encode()
+                resolved += 1
+            if value and value in claimed and claimed[value] != original:
+                raise ValueError(f"Multiple provider authorities would become {value}.")
+            claimed[value] = original
+            if value != original:
+                parts[index] = part.replace(original, value)
+        return match["prefix"] + ";".join(parts) + match["quote"]
 
     def resolve_tag(match: re.Match[str]) -> str:
-        if match["tag"] != "provider":
+        nonlocal in_application
+        if match["tag"] == "application":
+            in_application = not match[0].endswith("/>")
+        elif match["tag"] == "/application":
+            in_application = False
+        if not in_application or match["tag"] != "provider":
             return match[0]
         return "<provider" + _MANIFEST_ATTRIBUTE.sub(
             resolve_attribute, match["attributes"]
         ) + ">"
 
-    return _MANIFEST_TOKEN.sub(resolve_tag, text), resolved
+    text = _MANIFEST_TOKEN.sub(resolve_tag, text)
+    if aliases:
+        # Metadata can appear before its provider. Don't rewrite component names,
+        # package queries, or other attributes just because their text matches.
+        def repair_metadata(match: re.Match[str]) -> str:
+            nonlocal resolved
+            if match["tag"] != "meta-data":
+                return match[0]
+
+            def repair_value(attr: re.Match[str]) -> str:
+                nonlocal resolved
+                if attr["name"] != "android:value":
+                    return attr[0]
+                result, count = _provider_literals(
+                    attr[0].encode("utf-8", "surrogateescape"), aliases
+                )
+                resolved += count
+                return result.decode("utf-8", "surrogateescape")
+
+            return "<meta-data" + _MANIFEST_ATTRIBUTE.sub(
+                repair_value, match["attributes"]
+            ) + ">"
+
+        text = _MANIFEST_TOKEN.sub(repair_metadata, text)
+    return text, resolved, aliases
+
+
+def _provider_literals(data: bytes, aliases: dict[bytes, bytes]) -> tuple[bytes, int]:
+    """Match exact string literals and content URI hosts, never package prefixes."""
+    changed = 0
+    for old, new in aliases.items():
+        if old not in data:
+            continue
+        literal = re.escape(old)
+        pattern = re.compile(
+            rb'(?<=content://)' + literal + rb"""(?=[/?#"' <]|$)"""
+            + rb"""|(?<=["'])""" + literal + rb"""(?=["'])"""
+            + rb'|(?<=>)' + literal + rb'(?=<)'
+        )
+        data, count = pattern.subn(new, data)
+        changed += count
+    return data, changed
 
 
 def qualify_class_name(value: str, package: str) -> str:
@@ -165,7 +268,8 @@ def protect_manifest_values(text: str, package: str) -> tuple[str, list[str]]:
         return keep(match)
 
     def keep_queries(match: re.Match[str]) -> str:
-        return _PACKAGE_NAME_ELEMENT.sub(keep_foreign_package, match.group(0))
+        block = _PACKAGE_NAME_ELEMENT.sub(keep_foreign_package, match.group(0))
+        return _QUERY_AUTHORITY.sub(keep, block)
 
     text = _COMPONENT_ELEMENT.sub(keep_component, text)
     text = _CLASS_ATTRIBUTE.sub(keep, text)
@@ -221,6 +325,8 @@ def replace_package_references(
     namespace_references = 0
     qualified_components = 0
     preserved: list[str] = []
+    # The walk yields the root manifest before descending into res/ and smali*/.
+    aliases: dict[bytes, bytes] = {}
 
     for path, relative, size in iter_decoded_files(decoded):
         token.raise_if_cancelled()
@@ -242,12 +348,6 @@ def replace_package_references(
                 text, qualified_components = qualify_manifest_components(
                     data.decode("utf-8", errors="surrogateescape"), old
                 )
-                text, resolved = resolve_provider_authority_placeholders(text, new)
-                if resolved and log:
-                    log(
-                        f"Resolved {resolved} unexpanded package ID placeholder(s) "
-                        "in manifest provider authorities."
-                    )
                 if not rename_java_packages:
                     text, saved = protect_manifest_values(text, old)
                 data = text.encode("utf-8", errors="surrogateescape")
@@ -256,6 +356,16 @@ def replace_package_references(
             )
             if saved:
                 updated = restore_manifest_values(updated, saved)
+            if relative == MANIFEST_NAME:
+                text, resolved, aliases = _provider_authorities(
+                    updated.decode("utf-8", errors="surrogateescape"),
+                    new, repair_stale=old != new,
+                )
+                updated = text.encode("utf-8", errors="surrogateescape")
+                if resolved and log:
+                    log(f"Resolved {resolved} stale or placeholder provider reference(s).")
+            elif aliases and relative.lower().endswith((".smali", ".xml")):
+                updated, resolved = _provider_literals(updated, aliases)
             namespace_references += namespace
             occurrences += resolved
             if not occurrences and not (relative == MANIFEST_NAME and qualified_components):

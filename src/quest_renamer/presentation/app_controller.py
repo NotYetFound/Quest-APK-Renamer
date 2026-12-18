@@ -240,6 +240,7 @@ class AppController(QObject):
         self._install_message = ""
         self._install_token: CancellationToken | None = None
         self._install_generation = 0
+        self._install_serial = ""
         self._install_started_at = 0.0
         self._install_log_step = ""
         self._retry_bundle: BundleDraft | None = None
@@ -2417,8 +2418,18 @@ class AppController(QObject):
         if not self._device.connected or not self._device.serial:
             self._set_notice("Connect and authorize one Quest before installing.", "warning")
             return
-        total_size = bundle.total_size
-        required = total_size - (bundle.apk.stat().st_size if retry_only else 0)
+        # Updates, retries and destructive confirmations belong to the Quest
+        # that returned the original result, not the latest device poll.
+        if (allow_existing or retry_only) and self._device.serial != self._install_serial:
+            self._set_notice("The selected Quest changed. Start the install again.", "warning")
+            return
+        try:
+            bundle = replace(bundle, auxiliary_files=bundle.extra_files)
+            total_size = bundle.total_size
+            required = total_size - (bundle.apk.stat().st_size if retry_only else 0)
+        except (OSError, ValueError) as exc:
+            self._set_notice(f"Could not check the install files: {exc}", "error")
+            return
         if self._device.free_bytes is not None and required > self._device.free_bytes:
             self._set_notice(
                 f"This transfer needs {format_bytes(required)}, but the Quest only has "
@@ -2426,6 +2437,12 @@ class AppController(QObject):
                 "error",
             )
             return
+        if not retry_only:
+            self._retry_full_bundle = None
+        self._retry_bundle = None
+        self._pending_conflict_bundle = None
+        self._uninstall_candidate = None
+        self._install_serial = self._device.serial
         self._install_generation += 1
         generation = self._install_generation
         token = CancellationToken()
@@ -2466,7 +2483,7 @@ class AppController(QObject):
             args=(
                 generation,
                 bundle,
-                self._device.serial,
+                self._install_serial,
                 token,
                 retry_only,
                 allow_existing,
@@ -2497,6 +2514,16 @@ class AppController(QObject):
                 self.workerLogReady.emit(f"Install: {message}")
 
             if uninstall_first:
+                # The source may have changed while the confirmation was open.
+                # Check every input before removing the existing app and saves.
+                for path in (bundle.apk, *bundle.obbs, *bundle.extra_files):
+                    token.raise_if_cancelled()
+                    if not path.is_file():
+                        raise BundleInstallError(f"Replacement file missing: {path.name}")
+                    with path.open("rb") as stream:
+                        if not stream.read(1) and path == bundle.apk:
+                            raise BundleInstallError("The replacement APK is empty.")
+                token.raise_if_cancelled()
                 progress(0.01, f"Uninstalling {bundle.package_name} from the Quest")
                 self._bundle_installer.uninstall_package(bundle.package_name, serial, log=log)
                 token.raise_if_cancelled()
@@ -2714,14 +2741,17 @@ class AppController(QObject):
             )
             if self._library_controller is not None:
                 original_package = ""
-                if self._matched_library_profile_id:
+                if (
+                    self._matched_library_profile_id
+                    and self._install_serial == self._device.serial
+                ):
                     matched = self._library_controller.profile(self._matched_library_profile_id)
                     original_package = matched.original_package if matched is not None else ""
                 try:
                     profile = self._library_controller.record_install(
                         raw_outcome.bundle,
                         raw_outcome.result,
-                        self._device.serial,
+                        self._install_serial,
                         original_package=original_package,
                     )
                     if profile is not None:
@@ -2883,19 +2913,22 @@ class AppController(QObject):
         self._set_notice("Install verified. Moving the installed folder to Trash…")
         threading.Thread(
             target=self._source_cleanup_worker,
-            args=(source,),
+            args=(source, installed),
             daemon=True,
         ).start()
 
-    def _source_cleanup_worker(self, source: Path) -> None:
+    def _source_cleanup_worker(self, source: Path, installed: BundleDraft) -> None:
         try:
+            output = inspect_managed_output(installed.root, installed=installed)
+            if output.root != source:
+                raise ManagedOutputError("The installed folder changed during cleanup.")
             if self._move_to_trash is not None:
                 self._move_to_trash(source)
                 outcome = CleanupOutcome(source, moved_to_trash=True)
             else:
                 shutil.rmtree(source)
                 outcome = CleanupOutcome(source)
-        except OSError as exc:
+        except (OSError, ValueError) as exc:
             outcome = CleanupOutcome(source, str(exc))
         self.sourceCleanupReady.emit(outcome)
 
@@ -3440,6 +3473,7 @@ class AppController(QObject):
         self._retry_bundle = None
         self._retry_full_bundle = None
         self._pending_conflict_bundle = None
+        self._uninstall_candidate = None
         self._pending_library_profile_id = ""
         self._pending_library_package = ""
         self._matched_library_profile_id = ""

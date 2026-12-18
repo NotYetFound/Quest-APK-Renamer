@@ -19,6 +19,7 @@ Flickable {
     contentHeight: page ? page.implicitHeight + topInset + bottomInset : 0
     clip: true
     interactive: false
+    pixelAligned: true
     flickableDirection: Flickable.VerticalFlick
     // Qt 6.9+ lets the native scroller accept wheel input without mouse dragging.
     Component.onCompleted: {

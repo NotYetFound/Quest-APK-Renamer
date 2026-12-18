@@ -132,6 +132,7 @@ class UpdateController(QObject):
             self._result = raw_outcome.result
             latest = self._result.latest if self._result else None
             if latest is None:
+                self._banner_visible = False
                 self._status = "No compatible releases have been published yet."
                 self._tone = "neutral"
                 self.activityMessage.emit("Update check: no compatible release found.")

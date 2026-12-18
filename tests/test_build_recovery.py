@@ -10,6 +10,13 @@ from quest_renamer.infrastructure.build_recovery import (
 
 
 class BuildRecoveryTests(unittest.TestCase):
+    def test_corrupt_record_does_not_prevent_startup(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            record = Path(temporary) / "recovery.json"
+            record.write_bytes(b"\xff")
+            self.assertIsNone(read_build_recovery(record))
+            self.assertTrue(record.exists())
+
     def test_round_trip_accepts_only_a_sibling_staging_folder(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)

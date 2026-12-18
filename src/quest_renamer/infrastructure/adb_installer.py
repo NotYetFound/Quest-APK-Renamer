@@ -8,7 +8,6 @@ import shlex
 import threading
 import time
 import uuid
-from collections import OrderedDict
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -145,8 +144,6 @@ def format_eta(seconds: float) -> str:
 
 
 class AdbApkInstaller:
-    _MAX_LOCAL_HASHES = 32
-
     def __init__(
         self,
         *,
@@ -157,7 +154,6 @@ class AdbApkInstaller:
         self.resource_root = resource_root
         self.executable = executable
         self.runner = runner or ProcessRunner()
-        self._local_hashes: OrderedDict[tuple[Path, int, int], str] = OrderedDict()
 
     def install_bundle(
         self,
@@ -355,7 +351,11 @@ class AdbApkInstaller:
         if not bundle.obbs and not bundle.extra_files:
             raise BundleInstallError("There are no failed files to retry.")
         progress(0.04, "Preparing OBB retry")
-        prepared = self._prepare_obb_sync(bundle, target, token, progress, log)
+        # A retry only sees a subset. Another required OBB might have the
+        # same contents, so never move a different file into its place.
+        prepared = self._prepare_obb_sync(
+            bundle, target, token, progress, log, allow_reuse=False
+        )
         try:
             self._activate_prepared_obbs(prepared, target, token, log)
         except BundleInstallError as exc:
@@ -509,9 +509,13 @@ class AdbApkInstaller:
         token: CancellationToken,
         progress: Callable[[float, str], None],
         log: Callable[[str], None],
+        *,
+        allow_reuse: bool = True,
     ) -> tuple[_PreparedObb, ...]:
         try:
-            return self._prepare_obb_sync_impl(bundle, target, token, progress, log)
+            return self._prepare_obb_sync_impl(
+                bundle, target, token, progress, log, allow_reuse=allow_reuse
+            )
         except Exception:
             self._remove_transaction_staging(bundle, target, log)
             raise
@@ -523,6 +527,8 @@ class AdbApkInstaller:
         token: CancellationToken,
         progress: Callable[[float, str], None],
         log: Callable[[str], None],
+        *,
+        allow_reuse: bool,
     ) -> tuple[_PreparedObb, ...]:
         remote_root = f"/sdcard/Android/obb/{bundle.package_name}"
         transaction_id = uuid.uuid4().hex[:12]
@@ -563,7 +569,7 @@ class AdbApkInstaller:
                     continue
 
             reusable: _RemoteObb | None = None
-            for candidate in remote.values():
+            for candidate in remote.values() if allow_reuse else ():
                 if (
                     candidate.name in used_remote
                     or candidate.name in bundle_names
@@ -1005,24 +1011,16 @@ class AdbApkInstaller:
                 remote[name] = _RemoteObb(name, path, size)
         return remote
 
-    def _local_sha256(self, path: Path, token: CancellationToken) -> str:
-        stat = path.stat()
-        key = (path.resolve(), stat.st_size, stat.st_mtime_ns)
-        cached = self._local_hashes.get(key)
-        if cached is not None:
-            self._local_hashes.move_to_end(key)
-            return cached
+    @staticmethod
+    def _local_sha256(path: Path, token: CancellationToken) -> str:
+        # Keep digests local to one transfer. Extractors can preserve both
+        # size and mtime when replacing game data between installs.
         digest = hashlib.sha256()
         with path.open("rb") as handle:
             while chunk := handle.read(8 * 1024 * 1024):
                 token.raise_if_cancelled()
                 digest.update(chunk)
-        value = digest.hexdigest()
-        self._local_hashes[key] = value
-        self._local_hashes.move_to_end(key)
-        while len(self._local_hashes) > self._MAX_LOCAL_HASHES:
-            self._local_hashes.popitem(last=False)
-        return value
+        return digest.hexdigest()
 
     def _remote_sha256(
         self,
