@@ -77,7 +77,7 @@ class BulkControllerTests(unittest.TestCase):
 
     def test_shared_folder_queues_each_apk_once_and_never_trashes_parent(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
-            root = Path(temporary)
+            root = Path(temporary).resolve()
             game = root / "Game"
             self._game(game, "com.example.game")
             first = game / "game.apk"
