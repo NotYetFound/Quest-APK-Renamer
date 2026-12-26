@@ -1,6 +1,7 @@
 import tempfile
 import time
 import unittest
+import zipfile
 from pathlib import Path
 from unittest.mock import patch
 
@@ -65,6 +66,26 @@ class SelectiveInstaller:
 
 
 class BulkControllerTests(unittest.TestCase):
+    def test_same_archive_is_queued_once(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp).resolve()
+            archive = root / "game.zip"
+            with zipfile.ZipFile(archive, "w") as z:
+                z.writestr("game.apk", b"apk")
+                z.writestr("release.manifest", "Game Name;Package Name\nGame;com.test.game\n")
+            controller = self._controller(root)
+            controller._add_worker((archive, archive), False)
+            self.assertEqual(controller.count, 1)
+            entry = controller._model.entries()[0]
+            self.assertEqual(entry.source.source_path, archive)
+            self.assertFalse(entry.source.apk.exists())
+            fresh = controller._extract(entry, CancellationToken())
+            self.assertEqual(fresh.apk.read_bytes(), b"apk")
+            fresh.workspace.cleanup()
+            archive.write_bytes(b"changed")
+            with self.assertRaisesRegex(ValueError, "ZIP changed"):
+                controller._extract(entry, CancellationToken())
+
     def test_scan_parent_recognizes_uppercase_apk_in_root(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
@@ -121,7 +142,7 @@ class BulkControllerTests(unittest.TestCase):
             with patch.object(
                 controller, "_unique_output", side_effect=PermissionError("denied")
             ):
-                controller._build_worker(controller._model.entries(), CancellationToken(), {})
+                controller._build_worker(controller._model.entries(), CancellationToken())
             self.assertIn("0 succeeded • 1 failed", controller.overviewText)
             self.assertIn("denied", controller.overviewText)
 
@@ -222,6 +243,51 @@ class BulkControllerTests(unittest.TestCase):
             self.assertEqual(renames, [("com.example.first", "com.example.firsta")])
             states = [entry.status for entry in controller._model.entries()]
             self.assertEqual(states, ["Failed", "Built"])
+            self.assertTrue(controller.hasFailedBuilds)
+            controller.requestInstall()
+            controller.confirmOperation()
+            self._wait_until(lambda: not controller.isBusy)
+            self.assertEqual(controller._model.entries()[0].status, "Failed")
+            self.assertTrue(controller._model.entries()[1].installed)
+            self.assertTrue(controller.editTarget(0, "com.example.firsta"))
+            self.assertEqual(controller.editTarget(0, "com.custom.game"), "")
+            controller.setSuffix("b")
+            controller.retryBuilds()
+            controller.confirmOperation()
+            self._wait_until(lambda: not controller.isBusy)
+            self.assertEqual(builder.packages[2:], ["com.custom.game"])
+            self.assertFalse(controller.hasFailedBuilds)
+
+    def test_retry_partial_install_never_reinstalls_apk(self) -> None:
+        class PartialInstaller(SelectiveInstaller):
+            def install_bundle(self, bundle, *args, **kwargs):
+                self.packages.append(bundle.package_name)
+                raise BundleInstallError(
+                    "Transfer interrupted", apk_installed=True, failed_obbs=bundle.obbs
+                )
+
+            def retry_obbs(self, bundle, *args, **kwargs):
+                self.packages.append(bundle.obbs[0].name)
+                return BundleInstallResult(bundle.package_name, bundle.apk, (), True)
+
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            game = root / "Game"
+            self._game(game, "com.example.game")
+            name = "main.42.com.example.game.obb"
+            (game / name).write_bytes(b"game data")
+            installer = PartialInstaller()
+            controller = self._controller(root, installer=installer)
+            controller._add_worker((game,), False)
+            controller.requestInstall()
+            controller.confirmOperation()
+            self._wait_until(lambda: controller.hasOverview)
+            self.assertTrue(controller.hasFailedInstalls)
+            controller.retryInstalls()
+            controller.confirmOperation()
+            self._wait_until(lambda: not controller.isBusy)
+            self.assertEqual(installer.packages, ["com.example.game", name])
+            self.assertFalse(controller.hasFailedInstalls)
 
     def test_bulk_install_runs_every_item_and_reports_the_overview(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
@@ -245,15 +311,11 @@ class BulkControllerTests(unittest.TestCase):
             )
             self.assertIn("1 succeeded • 1 failed", controller.overviewText)
 
-    def test_bulk_uses_and_records_per_app_signing_identity(self) -> None:
+    def test_bulk_records_builds_and_installs_without_a_headset_key(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             game = root / "Game"
             self._game(game, "com.example.game")
-            key = root / "key.p12"
-            metadata = root / "identity.json"
-            key.touch()
-            metadata.touch()
             builder = SelectiveBuilder()
             installer = SelectiveInstaller()
             builds: list[tuple[str, str]] = []
@@ -268,7 +330,6 @@ class BulkControllerTests(unittest.TestCase):
                 device_snapshot=lambda: DeviceSnapshot(
                     True, "connected", "QUEST123", "Quest 3", 10_000_000_000
                 ),
-                signing_identity=lambda _package: (key, metadata),
                 record_build=lambda source, target, _result, _patches: builds.append(
                     (source.package_name, target)
                 ),
@@ -283,8 +344,7 @@ class BulkControllerTests(unittest.TestCase):
             controller.confirmOperation()
             self._wait_until(lambda: controller.hasOverview)
 
-            self.assertEqual(builder.requests[0].signing_keystore, key)
-            self.assertEqual(builder.requests[0].signing_metadata, metadata)
+            self.assertIsNone(builder.requests[0].signing_keystore)
             self.assertEqual(builds, [("com.example.game", "com.example.gamea")])
 
             controller.requestInstall()

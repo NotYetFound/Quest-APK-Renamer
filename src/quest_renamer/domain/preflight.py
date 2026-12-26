@@ -12,6 +12,7 @@ class PreflightResult:
     checks: tuple[ReadinessCheck, ...]
     host_required_bytes: int
     quest_required_bytes: int
+    in_place: bool = False
 
     @property
     def ready(self) -> bool:
@@ -31,4 +32,6 @@ class PreflightResult:
             return self.failures[0].detail or self.failures[0].label
         if self.warnings:
             return self.warnings[0].detail or self.warnings[0].label
+        if self.in_place:
+            return "Ready to build. Your game folder will be renamed in place."
         return "Ready to build. Source files will not be changed."

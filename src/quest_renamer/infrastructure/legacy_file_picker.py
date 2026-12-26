@@ -17,6 +17,7 @@ from quest_renamer.infrastructure.desktop_open import external_process_environme
 PickerKind = Literal[
     "folder",
     "apk",
+    "game",
     "apks",
     "archive",
     "save_archive",
@@ -84,6 +85,7 @@ def linux_picker_command(
             str(start),
             "*.qarlib|Quest APK Renamer Library (*.qarlib)"
             if kind == "archive"
+            else "*.apk *.APK *.zip *.ZIP|Game files" if kind in {"game", "apks"}
             else "*.apk *.APK|Android packages (*.apk, *.APK)",
         ]
 
@@ -110,6 +112,7 @@ def linux_picker_command(
             if kind == "save_json"
             else "Log files | *.log"
             if kind == "save_log"
+            else "Game files | *.apk *.APK *.zip *.ZIP" if kind in {"game", "apks"}
             else "Android packages | *.apk *.APK"
         )
         command.append(f"--file-filter={label}")
@@ -220,7 +223,7 @@ def _tk_pick(
                 selected = filedialog.askopenfilenames(
                     title=title,
                     initialdir=str(start),
-                    filetypes=[("Android packages", "*.apk"), ("All files", "*")],
+                    filetypes=[("Game files", "*.apk *.zip"), ("All files", "*")],
                 )
             elif kind in {"save_archive", "save_json", "save_log"}:
                 is_archive = kind == "save_archive"
@@ -261,7 +264,11 @@ def _tk_pick(
                 selected = filedialog.askopenfilename(
                     title=title,
                     initialdir=str(start),
-                    filetypes=[("Android packages", "*.apk"), ("All files", "*")],
+                    filetypes=[
+                        ("Game files", "*.apk *.zip") if kind == "game"
+                        else ("Android packages", "*.apk"),
+                        ("All files", "*"),
+                    ],
                 )
         finally:
             root.destroy()

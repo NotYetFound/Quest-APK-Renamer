@@ -43,7 +43,8 @@ Domain models          Infrastructure adapters
 - Worker results return as typed snapshots or results through queued Qt signals.
 - Bulk jobs execute sequentially in one worker and publish per-item snapshots through a
   `QAbstractListModel`; a failed item is recorded before the next item starts.
-- Bulk and Dashboard jobs resolve the same package-specific signing identity. Their verified
+- Only updates started from Library sign with a headset's saved key. Other Dashboard jobs and
+  Bulk use a key kept on the computer until a headset copy is confirmed. Their verified
   build/install results return to the Library on the Qt thread for headset identity persistence.
 - Cancellation is cooperative and occurs at documented safe boundaries. Bundle installs finish
   the active APK or OBB command, then stop before the next file.
@@ -55,10 +56,15 @@ Domain models          Infrastructure adapters
   Activation renames the source to a temporary backup, swaps the verified bundle into the exact
   source path, and rolls back if the second rename fails. The backup then moves to the platform
   Trash; if Trash is unavailable it becomes a visible recovery folder.
+- Rename in place moves OBBs and extra files instead of copying them. The whole move plan is saved
+  to the recovery record before the first move. A failure undoes the moves at once, and startup
+  undoes any that a crash interrupted. OBBs that a game fix may edit are copied, not moved.
+- `assets/` and `lib/` skip Apktool. They are scanned in the APK and added back as the same
+  compressed bytes. Builds with a game fix or patch, and unusual archives, decode everything.
 - Settings and reports use temporary-file replacement.
 - Optional post-install cleanup applies to the finished folder that was just installed, not an
   unrelated original. It runs only after APK and OBB verification and requires the app's build
-  report, a direct-child APK, and a non-home/non-root path. Source replacement and post-install
+  report, a direct-child APK, and a non-home/non-root path. Renaming in place and post-install
   cleanup remain independent settings.
 - New build identities are package-specific and stay in recoverable cache until a verified install
   stores them on the target headset. The legacy desktop signing store remains readable for

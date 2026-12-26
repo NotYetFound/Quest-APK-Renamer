@@ -67,7 +67,11 @@ def identify_signer(
                 searchable.extend((value, f"{key}={value}"))
     haystack = " ".join(searchable).lower()
     for entry in registry:
-        if any(needle.lower() in haystack for needle in entry.dn_contains):
+        if any(
+            needle.lower() in {value.lower() for value in searchable}
+            if "=" in needle else needle.lower() in haystack
+            for needle in entry.dn_contains
+        ):
             return SignerIdentity(entry.id, entry.label, entry.full_name, entry.color)
     common_name = extract_rdn(subject, "CN")
     return SignerIdentity(

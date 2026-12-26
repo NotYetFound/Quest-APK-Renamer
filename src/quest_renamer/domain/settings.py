@@ -13,9 +13,8 @@ class AppSettings:
     older_firmware_patch: bool = False
     delete_source_after_install: bool = False
     replace_source_after_build: bool = False
-    automatic_preflight: bool = True
+    desktop_notifications: bool = True
     check_updates: bool = True
-    key_backup_reminder: bool = True
     key_backup_folder: str = ""
     dismissed_update: str = ""
     tutorial_prompt_seen: bool = False

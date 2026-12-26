@@ -24,9 +24,13 @@ from PySide6.QtCore import (
 from quest_renamer.domain.analysis import ApkAnalysis
 from quest_renamer.domain.build import BuildError, BuildResult
 from quest_renamer.domain.bulk import package_with_suffix
-from quest_renamer.domain.installation import BundleInstallResult
+from quest_renamer.domain.installation import (
+    BundleInstallResult,
+    describe_install_failure,
+)
 from quest_renamer.domain.models import BuildRequest, BundleDraft, DeviceSnapshot
 from quest_renamer.domain.operations import CancellationToken, OperationCancelled
+from quest_renamer.domain.package_ids import package_id_error
 from quest_renamer.infrastructure.desktop_open import open_local_path
 from quest_renamer.infrastructure.local_bundles import BundleSelectionError
 from quest_renamer.infrastructure.managed_outputs import inspect_managed_output
@@ -57,6 +61,13 @@ class BulkEntry:
     built: bool = False
     installed: bool = False
     extra_file_count: int = 0
+    custom_id: bool = False
+    pending_files: BundleDraft | None = None
+    pending_serial: str = ""
+    failed_stage: str = ""
+    archive_stamp: tuple[int, ...] = ()
+    archive_bytes: int = 0
+    link_warning: str = ""
 
     @property
     def data_summary(self) -> str:
@@ -130,8 +141,8 @@ class BulkQueueModel(QAbstractListModel):
             return None
         entry = self._entries[index.row()]
         values: dict[int, Any] = {
-            self.FolderNameRole: entry.source.root.name,
-            self.FolderPathRole: str(entry.source.root),
+            self.FolderNameRole: entry.source.source_path.name,
+            self.FolderPathRole: str(entry.source.source_path),
             self.ApkNameRole: entry.source.apk.name,
             self.ObbSummaryRole: entry.data_summary,
             self.CurrentPackageRole: entry.current_package,
@@ -181,6 +192,25 @@ class BulkQueueModel(QAbstractListModel):
         self.endResetModel()
 
 
+def _stamp(path: Path) -> tuple[int, ...]:
+    info = path.stat()
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+
+def _relocate(bundle: BundleDraft, root: Path) -> BundleDraft:
+    """Rebase a validated ZIP selection (including a retry subset) into a fresh workspace."""
+    def move(path: Path) -> Path:
+        return root / path.relative_to(bundle.root)
+
+    return replace(
+        bundle, root=root, apk=move(bundle.apk), workspace=None,
+        data_parent=move(bundle.data_parent) if bundle.data_parent else None,
+        manifest=move(bundle.manifest) if bundle.manifest else None,
+        obbs=tuple(map(move, bundle.obbs)),
+        auxiliary_files=tuple(map(move, bundle.auxiliary_files or ())),
+    )
+
+
 class BulkController(QObject):
     queueChanged = Signal()
     busyChanged = Signal()
@@ -196,6 +226,7 @@ class BulkController(QObject):
     libraryInstallReady = Signal(object)
     activityMessage = Signal(str)
     renameSucceeded = Signal(str, str)
+    jobFinished = Signal(str, str)
 
     def __init__(
         self,
@@ -211,7 +242,6 @@ class BulkController(QObject):
         move_to_trash: Callable[[Path], None] | None = None,
         path_opener: Callable[[Path], bool] | None = None,
         clipboard_writer: Callable[[str], bool] | None = None,
-        signing_identity: Callable[[str], tuple[Path | None, Path | None]] | None = None,
         record_build: (
             Callable[[BundleDraft, str, BuildResult, tuple[str, ...]], object] | None
         ) = None,
@@ -233,7 +263,6 @@ class BulkController(QObject):
         self._device_snapshot = device_snapshot
         self._external_busy = external_busy or (lambda: False)
         self._move_to_trash = move_to_trash
-        self._signing_identity = signing_identity
         self._record_build = record_build
         self._record_install = record_install
         self._suffix = "a"
@@ -244,6 +273,7 @@ class BulkController(QObject):
         self._adding = False
         self._status = "Add several APKs or game folders to begin."
         self._progress = 0.0
+        self._retry_stage = ""
         self._pending_mode = ""
         self._pending_serial = ""
         self._token: CancellationToken | None = None
@@ -282,7 +312,7 @@ class BulkController(QObject):
         return (
             bool(entries)
             and not self.has_active_work()
-            and any(not item.built for item in entries)
+            and any(not item.built and not item.pending_serial for item in entries)
         )
 
     @Property(bool, notify=queueChanged)
@@ -340,6 +370,40 @@ class BulkController(QObject):
     def hasOverview(self) -> bool:
         return bool(self._overview_title)
 
+    @Property(bool, notify=queueChanged)
+    def hasFailedBuilds(self) -> bool:
+        return any(item.failed_stage == "build" for item in self._model.entries())
+
+    @Property(bool, notify=queueChanged)
+    def hasFailedInstalls(self) -> bool:
+        return any(item.failed_stage == "install" for item in self._model.entries())
+
+    @Slot(int, str, result=str)
+    def editTarget(self, row: int, value: str) -> str:
+        entries = self._model.entries()
+        if self.has_active_work() or not 0 <= row < len(entries):
+            return "Wait for the queue to finish."
+        entry = entries[row]
+        if entry.built or entry.installed or entry.pending_serial:
+            return "Remove this game and add its source again to change its ID."
+        value = value.strip()
+        default = ""
+        try:
+            default = package_with_suffix(entry.current_package, self._suffix)
+        except ValueError as exc:
+            if not value:
+                return str(exc)
+        target = value or default
+        if error := package_id_error(target, entry.current_package):
+            return error
+        if any(i != row and item.target_package == target for i, item in enumerate(entries)):
+            return "Another game already uses that ID."
+        self._model.replace_entry(
+            row, replace(entry, target_package=target, custom_id=target != default)
+        )
+        self.queueChanged.emit()
+        return ""
+
     @Slot(str)
     def setSuffix(self, value: str) -> None:
         if self.has_active_work() or any(item.built for item in self._model.entries()):
@@ -358,6 +422,8 @@ class BulkController(QObject):
         self._suffix = value
         self._suffix_error = ""
         for row, entry in enumerate(self._model.entries()):
+            if entry.custom_id or entry.pending_serial:
+                continue
             self._model.replace_entry(
                 row,
                 replace(
@@ -400,7 +466,8 @@ class BulkController(QObject):
             path = self._path_from_url(value)
             if path is None:
                 continue
-            paths.add(path if path.is_dir() or path.suffix.lower() == ".apk" else path.parent)
+            is_game = path.is_dir() or path.suffix.lower() in {".apk", ".zip"}
+            paths.add(path if is_game else path.parent)
         self._start_add(tuple(sorted(paths)), scan_parent=False)
 
     @Slot(QUrl)
@@ -421,6 +488,8 @@ class BulkController(QObject):
             return
         entry = entries[row]
         folder = entry.bundle.root if entry.built else entry.source.root
+        if not entry.built and entry.source.archive:
+            folder = entry.source.archive.parent
         if not folder.is_dir():
             self._set_status(f"{folder.name} is no longer available.")
             return
@@ -433,7 +502,7 @@ class BulkController(QObject):
         if not 0 <= row < len(entries):
             return
         entry = entries[row]
-        text = f"{entry.source.root.name}: {entry.status} — {entry.detail}"
+        text = f"{entry.source.source_path.name}: {entry.status} — {entry.detail}"
         if self._clipboard_writer(text):
             self._set_status("Entry details copied to the clipboard.")
         else:
@@ -470,18 +539,35 @@ class BulkController(QObject):
 
     @Slot()
     def requestBuild(self) -> None:
+        self._request_build(False)
+
+    @Slot()
+    def retryBuilds(self) -> None:
+        self._request_build(True)
+
+    def _request_build(self, retry: bool) -> None:
         if not self._operation_available() or not self.canBuild:
             return
         if self._suffix_error:
             self._set_status(self._suffix_error)
             return
-        targets = [item.target_package for item in self._model.entries() if not item.built]
-        if len(targets) != len(set(targets)):
+        if self._replace_sources and any(i.source.archive for i in self._model.entries()):
+            self._set_status("Turn off Rename in place before building ZIP archives.")
+            return
+        all_ids = [item.target_package for item in self._model.entries()]
+        targets = [item.target_package for item in self._model.entries()
+                   if not item.built and not item.pending_serial
+                   and (not retry or item.failed_stage == "build")]
+        if not targets:
+            return
+        if len(all_ids) != len(set(all_ids)):
             self._set_status("Two queued games would receive the same package ID.")
             return
+        self._retry_stage = "build" if retry else ""
         self._pending_mode = "build"
         replacement = (
-            " Each verified result will replace its source folder."
+            " Each game folder becomes its renamed copy. "
+            "Only the original APKs and leftover files go to Trash."
             if self._replace_sources
             else " Original folders will stay unchanged."
         )
@@ -494,18 +580,48 @@ class BulkController(QObject):
 
     @Slot()
     def requestInstall(self) -> None:
+        self._request_install(False)
+
+    @Slot()
+    def retryInstalls(self) -> None:
+        self._request_install(True)
+
+    def _request_install(self, retry: bool) -> None:
         if not self._operation_available() or not self.canInstall:
             return
         device = self._device_snapshot()
         if not device.connected or not device.serial:
             self._set_status("Connect and authorize one Quest before starting the queue.")
             return
-        entries = [item for item in self._model.entries() if not item.installed]
-        required = sum(item.bundle.total_size + 128 * 1024 * 1024 for item in entries)
+        entries = [item for item in self._model.entries()
+                   if not item.installed and item.failed_stage != "build"
+                   and (not retry or item.failed_stage == "install")]
+        if not entries:
+            self._set_status("Retry failed builds before installing those games.")
+            return
+        if any(i.pending_serial and i.pending_serial != device.serial for i in entries):
+            self._set_status("Reconnect the original Quest to retry the installation.")
+            return
+        if len({i.bundle.package_name for i in entries}) != len(entries):
+            self._set_status("Two queued installs have the same app ID. Remove one first.")
+            return
+        try:
+            required = sum(
+                (item.archive_bytes if item.bundle.archive else item.bundle.total_size)
+                + 128 * 1024 * 1024 for item in entries
+            )
+        except (ValueError, OSError) as exc:
+            self._set_status(f"Check the selected files: {exc}")
+            return
+        self._retry_stage = "install" if retry else ""
         space_note = ""
+        if not retry and self.hasFailedBuilds:
+            space_note = " Games that failed to build will be skipped."
         if device.free_bytes is not None and required > device.free_bytes:
-            space_note = " The full queue may not fit in the available Quest storage."
-        unbuilt = [item for item in entries if not item.built]
+            space_note += " The full queue may not fit in the available Quest storage."
+        if any(item.pending_files for item in entries):
+            space_note += " Partial installs will retry only pending files."
+        unbuilt = [item for item in entries if not item.built and not item.pending_files]
         if unbuilt:
             space_note += (
                 f" {len(unbuilt)} game{'s' if len(unbuilt) != 1 else ''} "
@@ -551,6 +667,7 @@ class BulkController(QObject):
         if not paths or self.has_active_work() or self._external_busy():
             return
         self._adding = True
+        self._token = CancellationToken()
         self.busyChanged.emit()
         self.queueChanged.emit()
         self._set_status("Checking selected game folders…", 0.0)
@@ -561,6 +678,7 @@ class BulkController(QObject):
         ).start()
 
     def _add_worker(self, roots: tuple[Path, ...], scan_parent: bool) -> None:
+        token = self._token or CancellationToken()
         candidates: list[Path] = []
         errors: list[str] = []
         if scan_parent:
@@ -573,7 +691,8 @@ class BulkController(QObject):
                 candidates = (
                     [parent]
                     if direct_apks
-                    else [path for path in sorted(children) if path.is_dir()]
+                    else [p for p in sorted(children) if p.is_dir()
+                          or (p.is_file() and p.suffix.lower() == ".zip")]
                 )
                 if not candidates:
                     errors.append(f"{parent.name}: no APKs or game folders found.")
@@ -584,8 +703,16 @@ class BulkController(QObject):
 
         additions: list[BulkEntry] = []
         for root in candidates:
+            if token.is_cancelled():
+                break
             try:
+                archive = root.suffix.lower() == ".zip" and root.is_file()
+                stamp = _stamp(root) if archive else ()
                 bundle = (
+                    self._inspector.inspect_apk(
+                        root, token=token, progress=self.progressReady.emit
+                    )
+                    if archive else
                     self._inspector.inspect_apk(root)
                     if root.is_file()
                     else self._inspector.inspect_folder(root)
@@ -594,9 +721,10 @@ class BulkController(QObject):
                 analysis_warning = ""
                 if self._analyzer is not None:
                     try:
-                        analysis = self._analyzer.analyze(bundle.apk)
+                        analysis = self._analyzer.analyze(bundle.apk, token=token)
                     except Exception as exc:
                         analysis_warning = f"APK analysis warning: {exc}"
+                token.raise_if_cancelled()
                 if analysis is not None:
                     bundle = self._inspector.apply_apk_identity(bundle, analysis.package_name)
                     bundle = replace(
@@ -609,8 +737,19 @@ class BulkController(QObject):
                 if not bundle.package_name:
                     raise BundleSelectionError("The package ID could not be detected.")
                 target = package_with_suffix(bundle.package_name, self._suffix)
+                bundle = replace(bundle, auxiliary_files=bundle.extra_files)
+                link_warning = bundle.skipped_links_warning
+                notes = " ".join(filter(None, (analysis_warning, link_warning)))
+                size = 0
+                if bundle.archive and bundle.workspace:
+                    size = bundle.total_size
+                    if _stamp(bundle.archive) != stamp:
+                        raise ValueError("ZIP changed during scan. Add it again.")
+                    bundle.workspace.cleanup()
+                    bundle = replace(bundle, workspace=None)
                 additions.append(
                     BulkEntry(
+                        archive_stamp=stamp, archive_bytes=size,
                         source=bundle,
                         bundle=bundle,
                         current_package=bundle.package_name,
@@ -618,16 +757,20 @@ class BulkController(QObject):
                         has_legacy_loader=(
                             analysis.has_legacy_loader if analysis is not None else False
                         ),
-                        detail=analysis_warning or "Ready for the queue",
-                        tone="warning" if analysis_warning else "neutral",
-                        extra_file_count=len(bundle.extra_files),
+                        detail=notes or "Ready for the queue",
+                        tone="warning" if notes else "neutral",
+                        link_warning=link_warning,
+                        extra_file_count=len(bundle.auxiliary_files or ()),
                     )
                 )
             except (BundleSelectionError, OSError, ValueError) as exc:
                 errors.append(f"{root.name}: {exc}")
             except Exception as exc:  # a broken adapter must not wedge the queue
                 errors.append(f"{root.name}: unexpected error: {exc}")
-        self.entriesReady.emit(tuple(additions), tuple(errors))
+        if token.is_cancelled():
+            self.entriesReady.emit((), ("Scan cancelled.",))
+        else:
+            self.entriesReady.emit(tuple(additions), tuple(errors))
 
     @Slot(object, object)
     def _apply_entries(self, raw_entries: object, raw_errors: object) -> None:
@@ -636,24 +779,30 @@ class BulkController(QObject):
         entries = tuple(item for item in entry_values if isinstance(item, BulkEntry))
         errors = tuple(str(item) for item in error_values)
         existing = {item.source.root.resolve() for item in self._model.entries()}
-        apks = {item.source.apk.resolve() for item in self._model.entries()}
+        apks = {(i.source.archive or i.source.apk).resolve() for i in self._model.entries()}
         additions: list[BulkEntry] = []
         for entry in entries:
             root = entry.source.root.resolve()
-            apk = entry.source.apk.resolve()
+            apk = (entry.source.archive or entry.source.apk).resolve()
             if apk in apks:
                 continue
             if any(root in other.parents or other in root.parents for other in existing):
-                errors += (f"{root.name}: nested queue folders are not allowed.",)
+                name = entry.source.source_path.name
+                errors += (f"{name}: nested queue folders are not allowed.",)
                 continue
             existing.add(root)
             apks.add(apk)
             additions.append(entry)
         count = self._model.append_many(additions)
         self._adding = False
+        self._token = None
         self.busyChanged.emit()
         self._queue_updated()
-        if errors:
+        if errors == ("Scan cancelled.",):
+            self._set_status("Scan cancelled.", 0.0)
+        elif errors:
+            for error in errors:
+                self.activityMessage.emit(f"Bulk scan: {error}")
             self._set_status(
                 f"Added {count}. {len(errors)} item{'s' if len(errors) != 1 else ''} "
                 f"need attention: {errors[0]}"
@@ -666,6 +815,7 @@ class BulkController(QObject):
     def _start_operation(self, mode: str) -> None:
         if not self._operation_available():
             return
+        entries = self._model.entries()
         self._busy = True
         self._token = CancellationToken()
         self._overview_title = ""
@@ -677,28 +827,35 @@ class BulkController(QObject):
             "Preparing bulk build…" if mode == "build" else "Preparing bulk install…",
             0.0,
         )
-        entries = self._model.entries()
         target = self._build_worker if mode == "build" else self._install_worker
-        identities: dict[str, tuple[Path | None, Path | None]] = {}
-        if mode == "build" and self._signing_identity is not None:
-            identities = {
-                entry.target_package: self._signing_identity(entry.target_package)
-                for entry in entries
-            }
         args = (
-            (entries, self._token, identities)
+            (entries, self._token)
             if mode == "build" else (entries, self._token, self._pending_serial)
         )
         threading.Thread(target=target, args=args, daemon=True).start()
+
+    def _extract(self, entry: BulkEntry, token: CancellationToken) -> BundleDraft:
+        archive = entry.bundle.archive
+        if not archive:
+            return entry.bundle
+        if _stamp(archive) != entry.archive_stamp:
+            raise ValueError("ZIP changed. Remove it and add it again.")
+        fresh = self._inspector.inspect_apk(
+            archive, token=token, progress=self.progressReady.emit
+        )
+        if _stamp(archive) != entry.archive_stamp:
+            raise ValueError("ZIP changed during extraction. Add it again.")
+        return replace(_relocate(entry.bundle, fresh.root), workspace=fresh.workspace)
 
     def _build_worker(
         self,
         entries: tuple[BulkEntry, ...],
         token: CancellationToken,
-        identities: dict[str, tuple[Path | None, Path | None]],
     ) -> None:
         settings = self._settings_store.load()
-        rows = [(row, item) for row, item in enumerate(entries) if not item.built]
+        rows = [(row, item) for row, item in enumerate(entries)
+                if not item.built and not item.pending_serial
+                and (not self._retry_stage or item.failed_stage == "build")]
         successes = 0
         failures = 0
         details: list[str] = []
@@ -715,17 +872,19 @@ class BulkController(QObject):
                 output = (
                     entry.source.root
                     if self._replace_sources
-                    else self._unique_output(default_output_folder(entry.source.root))
+                    else self._unique_output(default_output_folder(entry.source.output_base))
                 )
             except OSError as exc:
                 # A bad output location must fail this item, not abandon the queue.
                 failures += 1
-                details.append(f"{entry.source.root.name}: Output folder unavailable: {exc}")
+                details.append(
+                    f"{entry.source.source_path.name}: Output folder unavailable: {exc}"
+                )
                 self.itemReady.emit(
                     row,
                     replace(
                         entry,
-                        status="Failed",
+                        status="Failed", failed_stage="build",
                         detail=f"Output folder unavailable: {exc}",
                         tone="error",
                     ),
@@ -735,7 +894,9 @@ class BulkController(QObject):
                 source=entry.source,
                 package_name=entry.target_package,
                 output_root=output,
-                copy_obbs=settings.copy_obbs or self._replace_sources,
+                copy_obbs=(
+                    settings.copy_obbs or self._replace_sources
+                ),
                 sign_apk=settings.sign_apks,
                 patches=(PATCH_ID,)
                 if settings.older_firmware_patch and entry.has_legacy_loader
@@ -745,10 +906,10 @@ class BulkController(QObject):
                     settings.label_suffix if settings.change_display_name else ""
                 ),
                 rename_java_packages=settings.rename_java_packages,
-                signing_keystore=identities.get(entry.target_package, (None, None))[0],
-                signing_metadata=identities.get(entry.target_package, (None, None))[1],
             )
             try:
+                if entry.source.archive:
+                    request = replace(request, source=self._extract(entry, token))
                 preflight = self._preflight_service.check(
                     request,
                     device=self._device_snapshot(),
@@ -777,7 +938,7 @@ class BulkController(QObject):
                         ),
                     )
 
-                def log_build(message: str, name: str = entry.source.root.name) -> None:
+                def log_build(message: str, name: str = entry.source.source_path.name) -> None:
                     self.activityMessage.emit(f"Bulk build {name}: {message}")
 
                 result = self._build_engine.build(
@@ -793,9 +954,11 @@ class BulkController(QObject):
                 completed = replace(
                     entry,
                     bundle=finished,
-                    status="Built",
-                    detail="Signed and verified",
-                    tone="success",
+                    status="Built", failed_stage="",
+                    detail=" • ".join(
+                        filter(None, ("Signed and verified", entry.link_warning))
+                    ),
+                    tone="warning" if entry.link_warning else "success",
                     progress=1.0,
                     built=True,
                     installed=False,
@@ -818,11 +981,15 @@ class BulkController(QObject):
                     break
                 failures += 1
                 detail = str(exc) or exc.__class__.__name__
-                details.append(f"{entry.source.root.name}: {detail}")
+                details.append(f"{entry.source.source_path.name}: {detail}")
                 self.itemReady.emit(
                     row,
-                    replace(entry, status="Failed", detail=detail, tone="error"),
+                    replace(entry, status="Failed", detail=detail, tone="error",
+                            failed_stage="build"),
                 )
+            finally:
+                if request.source.workspace:
+                    request.source.workspace.cleanup()
         self.operationReady.emit(
             BulkOperationOutcome("build", successes, failures, cancelled, tuple(details))
         )
@@ -833,7 +1000,9 @@ class BulkController(QObject):
         token: CancellationToken,
         serial: str,
     ) -> None:
-        rows = [(row, item) for row, item in enumerate(entries) if not item.installed]
+        rows = [(row, item) for row, item in enumerate(entries)
+                if not item.installed and item.failed_stage != "build"
+                and (not self._retry_stage or item.failed_stage == "install")]
         successes = 0
         failures = 0
         details: list[str] = []
@@ -852,102 +1021,135 @@ class BulkController(QObject):
                 )
                 failures += len(rows) - position
                 details.append(f"{reason}; remaining games were skipped.")
-                for skipped_row, skipped in rows[position:]:
-                    self.itemReady.emit(
-                        skipped_row,
-                        replace(
-                            skipped,
-                            status="Skipped",
-                            detail=f"{reason} before this game was installed",
-                            tone="warning",
-                        ),
-                    )
+                self._skip_installs(rows[position:], reason)
                 break
-            self.itemReady.emit(
-                row,
-                replace(entry, status="Installing", detail="Preparing…", tone="active"),
-            )
-            try:
-
-                def progress(
-                    value: float,
-                    message: str,
-                    *,
-                    item_row: int = row,
-                    item_position: int = position,
-                    item_entry: BulkEntry = entry,
-                ) -> None:
-                    overall = (item_position + value) / max(1, len(rows))
-                    self.progressReady.emit(overall, message)
-                    self.itemReady.emit(
-                        item_row,
-                        replace(
-                            item_entry,
-                            status="Installing",
-                            detail=message,
-                            tone="active",
-                            progress=value,
-                        ),
-                    )
-
-                def log_install(message: str, name: str = entry.bundle.root.name) -> None:
-                    self.activityMessage.emit(f"Bulk install {name}: {message}")
-
-                result = self._bundle_installer.install_bundle(
-                    entry.bundle,
-                    serial,
-                    token=token,
-                    progress=progress,
-                    log=log_install,
-                    allow_existing=True,
-                )
-                if not result.package_verified:
-                    raise RuntimeError("The installed package could not be verified.")
-                self.libraryInstallReady.emit((entry.bundle, result, serial))
-                cleanup_detail = ""
-                tone = "success"
-                if self._cleanup_after_install and entry.built:
-                    try:
-                        self._cleanup_installed_bundle(entry.bundle)
-                        cleanup_detail = " • local folder moved to Trash"
-                    except (OSError, ValueError) as exc:
-                        cleanup_detail = f" • local folder kept: {exc}"
-                        tone = "warning"
-                self.itemReady.emit(
-                    row,
-                    replace(
-                        entry,
-                        status="Installed",
-                        detail="APK and OBB files verified" + cleanup_detail,
-                        tone=tone,
-                        progress=1.0,
-                        installed=True,
-                    ),
-                )
+            finished = self._install_entry(row, entry, serial, token, position, len(rows))
+            self.itemReady.emit(row, finished)
+            if finished.installed:
                 successes += 1
-                self.activityMessage.emit(f"Bulk install verified: {entry.bundle.root}")
-            except Exception as exc:  # one failed game must never stop the queue
-                if token.is_cancelled() or isinstance(exc, OperationCancelled):
-                    cancelled = True
-                    self.itemReady.emit(
-                        row,
-                        replace(
-                            entry,
-                            status="Cancelled",
-                            detail="Stopped safely",
-                            tone="warning",
-                        ),
-                    )
-                    break
+            elif finished.status == "Cancelled":
+                cancelled = True
+                break
+            else:
                 failures += 1
-                detail = str(exc) or exc.__class__.__name__
-                details.append(f"{entry.bundle.root.name}: {detail}")
-                self.itemReady.emit(
-                    row,
-                    replace(entry, status="Failed", detail=detail, tone="error"),
-                )
+                details.append(f"{entry.source.source_path.name}: {finished.detail}")
+                if token.is_cancelled():
+                    cancelled = True
+                    break
         self.operationReady.emit(
             BulkOperationOutcome("install", successes, failures, cancelled, tuple(details))
+        )
+
+    def _skip_installs(self, rows: list[tuple[int, BulkEntry]], reason: str) -> None:
+        for row, entry in rows:
+            self.itemReady.emit(
+                row,
+                replace(
+                    entry,
+                    status="Skipped", failed_stage="install",
+                    detail=f"{reason} before this game was installed",
+                    tone="warning",
+                ),
+            )
+
+    def _install_entry(
+        self,
+        row: int,
+        entry: BulkEntry,
+        serial: str,
+        token: CancellationToken,
+        position: int,
+        total: int,
+    ) -> BulkEntry:
+        """Install one game and return the row it should end up as. Never raises."""
+        name = entry.source.source_path.name
+
+        def progress(value: float, message: str) -> None:
+            self.progressReady.emit((position + value) / max(1, total), message)
+            self.itemReady.emit(row, replace(
+                entry, status="Installing", detail=message, tone="active", progress=value,
+            ))
+
+        def log(message: str) -> None:
+            self.activityMessage.emit(f"Bulk install {name}: {message}")
+
+        self.itemReady.emit(
+            row, replace(entry, status="Installing", detail="Preparing…", tone="active")
+        )
+        if entry.pending_serial and entry.pending_serial != serial:
+            return replace(entry, detail="Reconnect the original Quest to retry.")
+        active = entry.bundle
+        sent = entry.pending_files or entry.bundle
+        try:
+            active = self._extract(entry, token)
+            if entry.pending_files:
+                if active.archive:
+                    sent = _relocate(entry.pending_files, active.root)
+                result = self._bundle_installer.retry_obbs(
+                    sent, serial, token=token, progress=progress, log=log,
+                    keep_obb_names=tuple(path.name for path in active.obbs),
+                )
+            else:
+                sent = active
+                result = self._bundle_installer.install_bundle(
+                    sent, serial, token=token, progress=progress, log=log,
+                    allow_existing=True,
+                )
+            if not result.package_verified:
+                raise RuntimeError("The installed package could not be verified.")
+            self.libraryInstallReady.emit((entry.bundle, result, serial))
+            return self._installed_entry(entry)
+        except Exception as exc:  # one failed game must never stop the queue
+            return self._failed_install(entry, sent, serial, exc)
+        finally:
+            if active.workspace:
+                active.workspace.cleanup()
+
+    def _installed_entry(self, entry: BulkEntry) -> BulkEntry:
+        cleanup_detail = ""
+        tone = "success"
+        if self._cleanup_after_install and entry.built:
+            try:
+                self._cleanup_installed_bundle(entry.bundle)
+                cleanup_detail = " • local folder moved to Trash"
+            except (OSError, ValueError) as exc:
+                cleanup_detail = f" • local folder kept: {exc}"
+                tone = "warning"
+        if entry.link_warning:
+            cleanup_detail += f" • {entry.link_warning}"
+            tone = "warning"
+        self.activityMessage.emit(f"Bulk install verified: {entry.bundle.source_path}")
+        return replace(
+            entry,
+            status="Installed",
+            detail="APK and game files verified" + cleanup_detail,
+            tone=tone,
+            progress=1.0,
+            installed=True, failed_stage="", pending_files=None, pending_serial="",
+        )
+
+    @staticmethod
+    def _failed_install(
+        entry: BulkEntry, sent: BundleDraft, serial: str, error: Exception
+    ) -> BulkEntry:
+        failure = describe_install_failure(
+            sent, error, files_only=entry.pending_files is not None
+        )
+        if failure.cancelled:
+            return replace(entry, status="Cancelled", detail="Stopped safely", tone="warning")
+        if not failure.apk_installed:
+            return replace(entry, status="Failed", detail=failure.message, tone="error",
+                           failed_stage="install")
+        pending = failure.retry if failure.files_only else None
+        if pending is not None and pending.archive:
+            # The extracted ZIP is about to be deleted; keep paths a later one can reuse.
+            pending = _relocate(pending, entry.bundle.root)
+        prefix = "APK installed, files pending: " if pending else ""
+        return replace(
+            entry, status="Incomplete", detail=prefix + failure.message, tone="error",
+            bundle=replace(entry.bundle, required_identity=failure.retry.required_identity)
+            if failure.retry and not pending else entry.bundle,
+            pending_files=pending, pending_serial=serial, failed_stage="install",
         )
 
     @Slot(object)
@@ -1020,9 +1222,10 @@ class BulkController(QObject):
         if raw_outcome.cancelled:
             summary += " • remaining games were not started"
         if raw_outcome.details:
-            summary += "\n" + "\n".join(raw_outcome.details[:5])
+            summary += "\n" + "\n".join(raw_outcome.details)
         self._overview_text = summary
         self._status = summary.splitlines()[0]
+        self.jobFinished.emit(self._overview_title, self._status)
         self.busyChanged.emit()
         self.queueChanged.emit()
         self.statusChanged.emit()

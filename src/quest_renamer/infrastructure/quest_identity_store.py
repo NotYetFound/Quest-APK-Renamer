@@ -258,6 +258,10 @@ class QuestIdentityStore:
                 if _sha256(icon) != icon_hash:
                     raise QuestIdentityError("QAPKR app icon failed its checksum check.")
                 icon_path = str(destination / local_icon_name)
+            cached = profile.updated(signing_key_sha256=key_hash).to_mapping()
+            (staging / PROFILE_NAME).write_text(
+                json.dumps(cached, ensure_ascii=False), encoding="utf-8"
+            )
             if destination.exists():
                 shutil.rmtree(destination)
             os.replace(staging, destination)
@@ -270,6 +274,33 @@ class QuestIdentityStore:
             )
         finally:
             shutil.rmtree(staging, ignore_errors=True)
+
+    def cached(self, package_name: str) -> tuple[GameProfile, ...]:
+        """Keys cached from any headset for this app ID."""
+        if not is_valid_package_id(package_name):
+            return ()
+        found: dict[str, GameProfile] = {}
+        for path in self.cache_root.glob(f"*/{package_name}/{PROFILE_NAME}"):
+            try:
+                profile = GameProfile.from_mapping(json.loads(path.read_text("utf-8")))
+                digest = _sha256(path.with_name(KEY_NAME))
+            except (OSError, ValueError):
+                continue
+            metadata = path.with_name(METADATA_NAME)
+            if (
+                profile is None
+                or profile.target_package != package_name
+                or digest != profile.signing_key_sha256
+                or not _identity_metadata_is_valid(metadata)
+            ):
+                continue
+            icon = next(iter(sorted(path.parent.glob("icon.*"))), None)
+            found[digest] = profile.updated(
+                signing_keystore=str(path.with_name(KEY_NAME)),
+                signing_metadata=str(metadata),
+                app_icon=str(icon or ""),
+            )
+        return tuple(found.values())
 
     @staticmethod
     def _manifest_name(

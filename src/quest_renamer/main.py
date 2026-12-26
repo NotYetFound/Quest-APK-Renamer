@@ -7,12 +7,12 @@ import sys
 from collections.abc import MutableMapping
 from pathlib import Path
 
-from PySide6.QtCore import QCoreApplication, QTimer, QUrl
+from PySide6.QtCore import QCoreApplication, QLockFile, QTimer, QUrl
 from PySide6.QtGui import QFont, QIcon
 from PySide6.QtQml import QQmlApplicationEngine
 from PySide6.QtQuick import QQuickWindow
 from PySide6.QtQuickControls2 import QQuickStyle
-from PySide6.QtWidgets import QApplication
+from PySide6.QtWidgets import QApplication, QMessageBox, QSystemTrayIcon
 
 from quest_renamer import __version__
 from quest_renamer.infrastructure.activity_log import ActivityLog
@@ -20,6 +20,7 @@ from quest_renamer.infrastructure.adb_device import AdbDeviceService
 from quest_renamer.infrastructure.adb_installer import AdbApkInstaller
 from quest_renamer.infrastructure.apk_analyzer import ApktoolAnalyzer
 from quest_renamer.infrastructure.apk_build_engine import StagedApkBuildEngine
+from quest_renamer.infrastructure.apk_verification import InstallGuard
 from quest_renamer.infrastructure.app_paths import platform_app_paths
 from quest_renamer.infrastructure.detailed_apk_inspector import FullDecodeApkInspector
 from quest_renamer.infrastructure.github_releases import (
@@ -37,6 +38,7 @@ from quest_renamer.infrastructure.older_firmware_patch import verified_older_fir
 from quest_renamer.infrastructure.quest_identity_store import QuestIdentityStore
 from quest_renamer.infrastructure.settings_store import JsonSettingsStore
 from quest_renamer.infrastructure.signing_backup import SigningIdentityManager
+from quest_renamer.infrastructure.signing_identity import PendingKeys
 from quest_renamer.infrastructure.tool_manager import PinnedToolManager
 from quest_renamer.infrastructure.toolchain import (
     Toolchain,
@@ -46,6 +48,7 @@ from quest_renamer.infrastructure.toolchain import (
 from quest_renamer.infrastructure.trash import move_to_trash
 from quest_renamer.presentation.app_controller import AppController
 from quest_renamer.presentation.bulk_controller import BulkController
+from quest_renamer.presentation.desktop import Desktop
 from quest_renamer.presentation.file_dialog_controller import FileDialogController
 from quest_renamer.presentation.inspector_controller import InspectorController
 from quest_renamer.presentation.library_controller import LibraryController
@@ -188,6 +191,17 @@ def main() -> int:
         frozen_root=Path(frozen) if isinstance(frozen, str) else None
     )
     paths = platform_app_paths()
+    paths.data.mkdir(parents=True, exist_ok=True)
+    instance_lock = QLockFile(str(paths.data / "application.lock"))
+    instance_lock.setStaleLockTime(0)
+    if not instance_lock.tryLock(0):
+        if not smoke_test and screenshot_path is None:
+            QMessageBox.information(
+                None, "Quest APK Renamer",
+                "Could not lock the app data folder. Close any other copy of "
+                "Quest APK Renamer and check folder permissions.",
+            )
+        return 1
     toolchain = resolve_toolchain(
         resource_root=package_root,
         executable=Path(sys.executable),
@@ -211,13 +225,14 @@ def main() -> int:
         app.setWindowIcon(QIcon(str(icon)))
 
     engine = QQmlApplicationEngine()
-    inspector = LocalBundleInspector()
+    inspector = LocalBundleInspector(paths.cache / "imports")
     analyzer = ApktoolAnalyzer(
         toolchain,
         signer_registry=package_root / "resources" / "known-signers.json",
     )
     preflight = AutomaticPreflight(
         tools_ready=toolchain.build_ready,
+        unsigned_ready=toolchain.analysis_ready,
         tool_problems=toolchain.problems,
         cache_root=paths.cache / "build",
     )
@@ -251,26 +266,34 @@ def main() -> int:
         resource_root=package_root,
         executable=Path(sys.executable),
     )
+    identity_store = QuestIdentityStore(
+        paths.cache / "device-identities",
+        resource_root=package_root,
+        executable=Path(sys.executable),
+    )
+    # A new key stays here only until the headset is confirmed to have it.
+    pending_signing = paths.cache / "pending-signing"
     library_controller = LibraryController(
         library_store,
         signing_root=signing_root,
         installed_apps=device_service.installed_apps,
-        device_identities=QuestIdentityStore(
-            paths.cache / "device-identities",
-            resource_root=package_root,
-            executable=Path(sys.executable),
-        ),
+        device_identities=identity_store,
+        pending_keys=PendingKeys(pending_signing),
         parent=engine,
     )
     installer = AdbApkInstaller(
+        guard=InstallGuard(
+            analyzer, library_controller.install_profile, identity_store.save,
+            library_controller.wait_for_inventory, identity_store.cached,
+        ),
+        receipt_root=paths.data / "transfer-receipts",
         resource_root=package_root,
         executable=Path(sys.executable),
     )
     build_engine = StagedApkBuildEngine(
         toolchain,
-        # New identities live in recoverable cache only until a verified install
-        # copies them to that headset's /sdcard/QAPKR folder.
-        signing_root=paths.cache / "pending-signing",
+        verifier=analyzer,
+        signing_root=pending_signing,
         cache_root=paths.cache / "build",
         older_firmware_asset=older_firmware_asset,
         move_to_trash=move_to_trash,
@@ -337,6 +360,7 @@ def main() -> int:
             )
         )
         preflight.tools_ready = toolchain.build_ready
+        preflight.unsigned_ready = toolchain.analysis_ready
         preflight.tool_problems = toolchain.problems
         controller.refreshToolchainState(
             retry_analysis=not analysis_was_ready and toolchain.analysis_ready
@@ -363,12 +387,6 @@ def main() -> int:
         parent=engine,
     )
 
-    def bulk_signing_identity(package_name: str) -> tuple[Path | None, Path | None]:
-        profile = library_controller.profile_for_target(package_name)
-        if profile is None or not profile.key_available:
-            return None, None
-        return Path(profile.signing_keystore), Path(profile.signing_metadata)
-
     bulk_controller = BulkController(
         inspector=inspector,
         analyzer=analyzer,
@@ -383,7 +401,6 @@ def main() -> int:
             or tool_controller.has_active_work()
         ),
         move_to_trash=move_to_trash,
-        signing_identity=bulk_signing_identity,
         record_build=library_controller.record_build,
         record_install=library_controller.record_install,
         parent=engine,
@@ -421,6 +438,11 @@ def main() -> int:
     update_controller.activityMessage.connect(controller.recordActivity)
     library_controller.activityMessage.connect(controller.recordActivity)
     controller.settingsChanged.connect(update_controller.refreshPreference)
+    desktop = Desktop(
+        paths.cache, lambda: controller.has_active_work() or bulk_controller.has_active_work()
+    )
+    desktop.setParent(engine)
+    engine.rootContext().setContextProperty("desktopActions", desktop)
     engine.rootContext().setContextProperty("appController", controller)
     engine.rootContext().setContextProperty("bulkController", bulk_controller)
     engine.rootContext().setContextProperty("inspectorController", inspector_controller)
@@ -436,6 +458,23 @@ def main() -> int:
     if not engine.rootObjects():
         return 1
     root_window = engine.rootObjects()[0]
+    if not smoke_test and screenshot_path is None and isinstance(root_window, QQuickWindow):
+        tray = QSystemTrayIcon(app.windowIcon(), app)
+        hide = QTimer(app)
+        hide.setSingleShot(True)
+        hide.timeout.connect(tray.hide)
+
+        def notify(title: str, message: str) -> None:
+            if (root_window.isActive() or not controller.notifications_enabled()
+                    or not QSystemTrayIcon.supportsMessages()):
+                return
+            tray.show()
+            tray.showMessage(title, message[:240])
+            hide.start(15000)
+
+        tray.messageClicked.connect(root_window.requestActivate)
+        controller.jobFinished.connect(notify)
+        bulk_controller.jobFinished.connect(notify)
     if screenshot_path is not None and isinstance(root_window, QQuickWindow):
         root_window.setProperty("pageIndex", screenshot_page)
 

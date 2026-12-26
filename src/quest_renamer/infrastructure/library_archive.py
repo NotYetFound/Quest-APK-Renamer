@@ -96,7 +96,7 @@ def export_library_archive(destination: Path, profiles: tuple[GameProfile, ...])
         raise LibraryArchiveError("The Library contains too many identities to export safely.")
     destination = destination.expanduser().resolve(strict=False)
     if destination.suffix.casefold() != ARCHIVE_SUFFIX:
-        destination = destination.with_suffix(ARCHIVE_SUFFIX)
+        destination = destination.with_name(destination.name + ARCHIVE_SUFFIX)
     destination.parent.mkdir(parents=True, exist_ok=True)
     entries: list[dict[str, object]] = []
     artifacts: dict[str, bytes] = {}

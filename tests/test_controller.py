@@ -4,6 +4,7 @@ import tempfile
 import threading
 import time
 import unittest
+import zipfile
 from pathlib import Path
 from unittest.mock import Mock, patch
 
@@ -353,6 +354,23 @@ class ControllerTests(unittest.TestCase):
                     release.set()
                 self._wait_until(lambda: controller.canBuild)
             self.assertEqual(calls, ["com.mr.example.game", "com.latest.example.game"])
+
+    def test_zip_keeps_original_location_and_uses_sibling_output(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp).resolve()
+            archive = root / "Game.zip"
+            with zipfile.ZipFile(archive, "w") as z:
+                z.writestr("game.apk", b"apk")
+                z.writestr("release.manifest", "Game Name;Package Name\nGame;com.test.game\n")
+            controller = AppController(
+                paths=AppPaths(data=root / "data", cache=root / "cache"),
+                build_engine=object(),  # type: ignore[arg-type]
+            )
+            controller.chooseFolderPath(str(archive))
+            self._wait_until(lambda: controller.hasBundle)
+            self.assertEqual(controller.folderPath, str(archive))
+            self.assertEqual(controller.outputFolder, str(root / "Game - Renamed"))
+            self.assertTrue(controller.canBuild)
 
     def test_controller_is_ready_after_a_bundle_is_selected(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
@@ -746,11 +764,32 @@ class ControllerTests(unittest.TestCase):
             folder, apk, (obb,), package_name="com.example.first"
         )
 
+    def test_downgrade_cancel_and_headset_switch_do_not_install(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            controller, installer, bundle = self._install_fixture(Path(temporary))
+            installer.install_bundle.side_effect = InstalledPackageConflict(
+                bundle.package_name, ("48", "47")
+            )
+            prompts = []
+            controller.downgradeRequested.connect(lambda *args: prompts.append(args))
+            controller._start_bundle_install(bundle)
+            self._wait_until(lambda: bool(prompts))
+            self.assertEqual(prompts[0], (bundle.package_name, "48", "47"))
+            controller.cancelPackageInstall()
+            controller.continuePackageInstall()
+            installer.install_bundle.assert_called_once()
+            controller._start_bundle_install(bundle)
+            self._wait_until(lambda: len(prompts) == 2)
+            controller._apply_device_snapshot(DeviceSnapshot(True, serial="B"))
+            controller.continuePackageInstall()
+            self.assertEqual(installer.install_bundle.call_count, 2)
+            installer.uninstall_package.assert_not_called()
+
     def test_replacement_confirmation_cannot_follow_a_headset_switch(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             controller, installer, bundle = self._install_fixture(Path(temporary))
             installer.install_bundle.side_effect = BundleInstallError(
-                "INSTALL_FAILED_UPDATE_INCOMPATIBLE"
+                "Version downgrade", downgrade=True
             )
             controller._start_bundle_install(bundle)
             self._wait_until(lambda: controller._uninstall_candidate is not None)
@@ -765,7 +804,7 @@ class ControllerTests(unittest.TestCase):
             with self.subTest(missing=missing), tempfile.TemporaryDirectory() as temporary:
                 controller, installer, bundle = self._install_fixture(Path(temporary))
                 installer.install_bundle.side_effect = BundleInstallError(
-                    "INSTALL_FAILED_VERSION_DOWNGRADE"
+                    "Version downgrade", downgrade=True
                 )
                 controller._start_bundle_install(bundle)
                 self._wait_until(lambda c=controller: c._uninstall_candidate is not None)
@@ -899,7 +938,7 @@ class ControllerTests(unittest.TestCase):
             self.assertEqual(requested, ["com.example.game"])
             self.assertIn("Install verified", controller.notice)
 
-    def test_key_backup_reminder_and_restore_flow_are_wired_to_the_controller(self) -> None:
+    def test_manual_key_backup_and_restore_still_work_without_reminders(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             source = root / "source"
@@ -920,13 +959,11 @@ class ControllerTests(unittest.TestCase):
                 signing_manager=manager,
                 paths=AppPaths(data=root / "data", cache=root / "cache"),
             )
-            reminders: list[bool] = []
-            controller.signingBackupReminderRequested.connect(lambda: reminders.append(True))
             controller.chooseFolder(QUrl.fromLocalFile(str(source)))
             self._wait_until(lambda: controller.canBuild)
 
             controller.requestBuild()
-            self._wait_until(lambda: bool(reminders))
+            self._wait_until(lambda: controller.hasBuildResult)
             backup_parent = root / "backups"
             backup_parent.mkdir()
             controller.backupSigningKey(QUrl.fromLocalFile(str(backup_parent)))

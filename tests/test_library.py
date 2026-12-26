@@ -2,6 +2,7 @@ import tempfile
 import threading
 import time
 import unittest
+from dataclasses import replace
 from pathlib import Path
 
 from PySide6.QtCore import QCoreApplication, QUrl
@@ -11,6 +12,7 @@ from quest_renamer.domain.build import BuildResult, PackageRewriteReport
 from quest_renamer.domain.installation import BundleInstallResult, InstalledObb
 from quest_renamer.domain.library import GameProfile, LibraryObb, QuestIdentityRecord
 from quest_renamer.domain.models import BundleDraft, DeviceSnapshot, InstalledQuestApp
+from quest_renamer.domain.signers import SignerIdentity
 from quest_renamer.infrastructure.app_paths import AppPaths
 from quest_renamer.infrastructure.library_store import GameLibraryStore
 from quest_renamer.presentation.app_controller import AppController
@@ -700,7 +702,7 @@ class LibraryTests(unittest.TestCase):
                 time.sleep(0.005)
             self.assertEqual([row["id"] for row in library.rows], ["com.second.game"])
 
-    def test_dashboard_source_restores_the_saved_id_and_key_automatically(self) -> None:
+    def test_only_a_library_update_uses_the_saved_id_and_key(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             source = root / "update"
@@ -744,6 +746,18 @@ class LibraryTests(unittest.TestCase):
 
             controller.chooseFolder(QUrl.fromLocalFile(str(source)))
             self._wait_for_analysis(controller)
+            self.assertEqual(controller.packageId, "com.mr.example.game")
+            self.assertEqual(controller.libraryMatch, "")
+            self.assertIsNone(controller._build_request().signing_keystore)
+            # A picker that fails reports nothing, so the next game must stay a normal rename.
+            controller.prepareLibraryUpdate("com.qa.example.game")
+            controller.chooseFolder(QUrl.fromLocalFile(str(source)))
+            self._wait_for_analysis(controller)
+            self.assertEqual(controller.packageId, "com.mr.example.game")
+
+            controller.prepareLibraryUpdate("com.qa.example.game")
+            controller.chooseLibraryUpdate(QUrl.fromLocalFile(str(source)))
+            self._wait_for_analysis(controller)
 
             self.assertEqual(controller.packageId, "com.qa.example.game")
             controller.setSetting("copy_obbs", False)
@@ -754,12 +768,32 @@ class LibraryTests(unittest.TestCase):
             self.assertIsNotNone(request)
             self.assertEqual(request.signing_keystore, key)  # type: ignore[union-attr]
             self.assertEqual(request.signing_metadata, metadata)  # type: ignore[union-attr]
+            library.setDevice(DeviceSnapshot(False))
+            controller.chooseFolder(QUrl.fromLocalFile(str(source)))
+            self._wait_for_analysis(controller)
+            self.assertEqual(controller.packageId, "com.mr.example.game")
+            library.setDevice(DeviceSnapshot(True, "connected", "QUEST123", "Quest 3"))
+            self._wait_for_library(library)
+            self.assertEqual(controller.packageId, "com.mr.example.game")
+            self.assertIsNone(controller._build_request().signing_keystore)
+            with self.assertRaises(ValueError):
+                library.install_profile(request.source, "OTHER")
+            # Unplugging before the files are chosen must not turn it into a normal rename.
+            controller.prepareLibraryUpdate("com.qa.example.game")
+            library.setDevice(DeviceSnapshot(False))
+            controller.chooseLibraryUpdate(QUrl.fromLocalFile(str(source)))
+            self._wait_for_analysis(controller)
+            self.assertIn("Reconnect the headset", controller.notice)
+            self.assertFalse(controller.canBuild)
+            library.setDevice(DeviceSnapshot(True, "connected", "QUEST123", "Quest 3"))
+            self._wait_for_library(library)
             # A newer download can replace the contents without changing the folder name.
             obb_dir = source / "com.example.game"
             obb_dir.mkdir()
             obb = obb_dir / "main.47.com.example.game.obb"
             obb.write_bytes(b"updated expansion")
-            controller.chooseFolder(QUrl.fromLocalFile(str(source)))
+            controller.prepareLibraryUpdate("com.qa.example.game")
+            controller.chooseLibraryUpdate(QUrl.fromLocalFile(str(source)))
             self._wait_for_analysis(controller)
             refreshed = controller._build_request()
             self.assertIsNotNone(refreshed)
@@ -842,7 +876,8 @@ class LibraryTests(unittest.TestCase):
                 paths=AppPaths(root / "data", root / "cache"),
             )
 
-            controller.chooseFolder(QUrl.fromLocalFile(str(source)))
+            controller.prepareLibraryUpdate("com.dev.example.game")
+            controller.chooseLibraryUpdate(QUrl.fromLocalFile(str(source)))
             self._wait_for_analysis(controller)
 
             self.assertFalse(controller.canBuild)
@@ -882,6 +917,57 @@ class LibraryTests(unittest.TestCase):
 
             self.assertIn("needs attention", controller.notice)
             self.assertEqual(library.rows[0]["status"], "Key issue")
+
+    def test_installed_managed_ids_point_to_library_and_other_signers_are_stopped(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            source = root / "update"
+            source.mkdir()
+            (source / "game.apk").write_bytes(b"apk")
+            key, metadata = root / "key.p12", root / "key.json"
+            key.write_bytes(b"key")
+            metadata.write_text('{"alias":"q","password":"p"}', encoding="utf-8")
+            target = "com.mr.example.game"
+            identities = RecordingQuestIdentityStore(root / "identity-cache")
+            saved = GameProfile.create(
+                game_name="Example", original_package="com.example.game", target_package=target,
+                source_signer_id="original", signing_keystore=str(key),
+                signing_metadata=str(metadata),
+            )
+            identities.records = (QuestIdentityRecord(target, saved),)
+            library = LibraryController(
+                GameLibraryStore(root / "library.json"), signing_root=root / "signing",
+                installed_apps=lambda _serial: (InstalledQuestApp(target, "42"),),
+                device_identities=identities,  # type: ignore[arg-type]
+            )
+            library.setDevice(DeviceSnapshot(True, "connected", "QUEST123", "Quest 3"))
+            self._wait_for_library(library)
+            controller = AppController(
+                analyzer=UpdateAnalyzer(),
+                preflight_service=AutomaticPreflight(tools_ready=True),
+                build_engine=object(),  # type: ignore[arg-type]
+                library_controller=library, paths=AppPaths(root / "data", root / "cache"),
+            )
+            url = QUrl.fromLocalFile(str(source))
+            controller.chooseFolder(url)
+            self._wait_for_analysis(controller)
+            self.assertEqual(controller.packageId, target)
+            self.assertIn("Update it from Library", controller.copyMode)
+            controller.prepareLibraryUpdate(target)
+            controller.chooseLibraryUpdate(url)
+            self._wait_for_analysis(controller)
+            self.assertTrue(controller.copyMode.startswith("Update •"))
+
+            other = SignerIdentity("other", "Other", "Other")
+            assert controller._bundle is not None
+            controller._bundle = replace(controller._bundle, signer_identity=other)
+            controller._pending_library_profile_id = saved.id
+            controller._pending_library_package = target
+            controller._matched_library_profile_id = ""
+            self.assertTrue(controller._restore_library_identity("com.example.game"))
+            self.assertEqual(controller.packageId, "")
+            self.assertFalse(controller.canBuild)
+            self.assertIn("different original signer", controller.notice)
 
     def test_plain_installed_app_update_is_kept_unmodified(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:

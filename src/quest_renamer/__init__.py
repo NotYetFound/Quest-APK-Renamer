@@ -1,3 +1,13 @@
 """Quest APK Renamer."""
 
-__version__ = "1.5.6"
+import sys
+from pathlib import Path
+
+__version__ = "1.6.0"
+
+if getattr(sys, "frozen", False):
+    _preview = Path(__file__).with_name("preview-version.txt")
+    if _preview.is_file():
+        _tag = _preview.read_text(encoding="ascii").strip()
+        if _tag.startswith(__version__ + "-"):
+            __version__ = _tag

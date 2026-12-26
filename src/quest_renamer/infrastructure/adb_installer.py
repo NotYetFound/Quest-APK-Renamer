@@ -9,7 +9,8 @@ import threading
 import time
 import uuid
 from collections.abc import Callable, Iterable
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
+from itertools import islice
 from pathlib import Path
 
 from quest_renamer.domain.installation import (
@@ -18,6 +19,7 @@ from quest_renamer.domain.installation import (
     InstalledObb,
     InstalledPackageConflict,
 )
+from quest_renamer.domain.library import GameProfile
 from quest_renamer.domain.models import BundleDraft
 from quest_renamer.domain.obb_names import (
     PRESERVED_OBB,
@@ -26,12 +28,15 @@ from quest_renamer.domain.obb_names import (
 )
 from quest_renamer.domain.operations import CancellationToken, OperationCancelled
 from quest_renamer.domain.package_ids import is_valid_package_id
-from quest_renamer.infrastructure.adb_device import find_adb
+from quest_renamer.infrastructure.adb_device import find_adb, parse_user_package_versions
+from quest_renamer.infrastructure.apk_verification import InstallGuard
+from quest_renamer.infrastructure.managed_outputs import verify_build_inventory
 from quest_renamer.infrastructure.process_runner import (
     CommandFailed,
     CommandTimedOut,
     ProcessRunner,
 )
+from quest_renamer.infrastructure.transfer_inventory import batch_hashes, record_transfers
 
 _OBB_NAME = PRESERVED_OBB
 _STAGING_NAME = re.compile(
@@ -60,13 +65,21 @@ def _rolled_back_sources(
 
 _INSTALL_FAILURE = re.compile(r"Failure\s*\[(INSTALL_[A-Z_]+)(?::\s*(.*?))?\]", re.IGNORECASE)
 _INSTALL_FAILURE_TEXT = {
+    "INSTALL_FAILED_CONFLICTING_PROVIDER": (
+        "A content provider still uses another app's ID. Rebuild from the original "
+        "and report the provider name if the conflict remains."
+    ),
+    "INSTALL_FAILED_DUPLICATE_PERMISSION": (
+        "Another app owns a custom permission this APK declares. "
+        "Rebuild the copy and report the permission name if it still fails."
+    ),
     "INSTALL_FAILED_UPDATE_INCOMPATIBLE": (
-        "The app on the Quest was signed with a different key. Uninstall it first, "
-        "or build this copy with the saved signing identity for that app."
+        "The app was signed with a different key. Restore its key in Library if "
+        "you have a backup, or choose a new ID for a separate copy. Keep your saves."
     ),
     "INSTALL_FAILED_VERSION_DOWNGRADE": (
-        "The Quest already has a newer version of this app. Uninstall it first to "
-        "install an older build."
+        "The Quest rejected the downgrade. The newer version is still installed. "
+        "Use a newer APK or build a separate copy with another app ID."
     ),
     "INSTALL_FAILED_INSUFFICIENT_STORAGE": (
         "The Quest does not have enough free storage for this APK."
@@ -91,6 +104,10 @@ _INSTALL_FAILURE_TEXT = {
 
 # Seconds between remote size probes while a large OBB is being pushed.
 _PUSH_PROGRESS_INTERVAL = 1.5
+_REMOTE_ANDROID = "/sdcard/Android"
+# Small companion files are hashed on the headset together, one command per batch.
+_HASH_BATCH = 24
+_HASH_BATCH_FILE_LIMIT = 8 * 1024**2
 
 
 @dataclass(frozen=True, slots=True)
@@ -111,6 +128,37 @@ class _PreparedObb:
     backup_path: str = ""
     # Whether a file already occupied remote_path before activation and was moved aside.
     remote_existed: bool = False
+    prior_backups: tuple[str, ...] = ()
+    other_backups: tuple[tuple[str, str], ...] = ()
+
+
+@dataclass(slots=True)
+class _ObbTransaction:
+    """State shared by every OBB prepared for one install."""
+
+    bundle: BundleDraft
+    target: tuple[Path, str, str]
+    token: CancellationToken
+    progress: Callable[[float, str], None]
+    log: Callable[[str], None]
+    remote_root: str
+    remote: dict[str, _RemoteObb]
+    allow_reuse: bool
+    id: str = field(default_factory=lambda: uuid.uuid4().hex[:12])
+    # Digests already read from the headset, and files already claimed by an OBB.
+    digests: dict[str, str] = field(default_factory=dict)
+    used: set[str] = field(default_factory=set)
+
+
+@dataclass(frozen=True, slots=True)
+class _ObbStep:
+    """One OBB's place in the transfer and its share of the progress bar."""
+
+    index: int
+    source: Path
+    size: int
+    base: float
+    span: float
 
 
 def classify_install_failure(output: Iterable[str]) -> str:
@@ -150,10 +198,31 @@ class AdbApkInstaller:
         resource_root: Path | None = None,
         executable: Path | None = None,
         runner: ProcessRunner | None = None,
+        receipt_root: Path | None = None,
+        guard: InstallGuard | None = None,
     ) -> None:
+        self.receipt_root = receipt_root
+        self.guard = guard
         self.resource_root = resource_root
         self.executable = executable
         self.runner = runner or ProcessRunner()
+
+    def verify_replacement(
+        self, bundle: BundleDraft, serial: str, token: CancellationToken
+    ) -> None:
+        if self.guard:
+            self.guard.prepare(bundle, serial, token)
+        token.raise_if_cancelled()
+
+    def _save_key(self, serial: str, bundle: BundleDraft, profile: GameProfile) -> None:
+        assert self.guard is not None
+        try:
+            self.guard.save(serial, profile.updated(installed_version=bundle.version_code))
+        except Exception as exc:
+            raise BundleInstallError(
+                f"Update key could not be saved. Keep the local build: {exc}",
+                required_identity=profile.id,
+            ) from exc
 
     def install_bundle(
         self,
@@ -170,11 +239,33 @@ class AdbApkInstaller:
         log = log or (lambda _message: None)
         target = self._validated_target(bundle, serial)
         bundle = replace(bundle, auxiliary_files=bundle.extra_files)
+        try:
+            if warning := verify_build_inventory(bundle):
+                log(warning)
+        except (OSError, ValueError) as exc:
+            raise BundleInstallError(str(exc)) from exc
+        if link_warning := bundle.skipped_links_warning:
+            log(link_warning)
 
         token.raise_if_cancelled()
         progress(0.02, "Checking installed package")
-        if not allow_existing and self._package_is_installed(
-            bundle.package_name, target, token, log
+        profile = None
+        if self.guard:
+            progress(0.03, "Checking APK and waiting for headset keys")
+            bundle, profile = self.guard.prepare(bundle, serial, token)
+        if bundle.required_identity and (not profile or profile.id != bundle.required_identity):
+            raise BundleInstallError("Restore the original update key before retrying.")
+        # Check the actual APK and current headset, not a possibly stale Library row.
+        installed = self._installed_version(bundle.package_name, target, token, log)
+        selected = bundle.version_code
+        if installed.isdecimal() and selected.isdecimal() and int(selected) < int(installed):
+            versions = (installed, selected)
+            if not allow_existing or bundle.confirmed_downgrade != versions:
+                raise InstalledPackageConflict(bundle.package_name, versions)
+        elif bundle.confirmed_downgrade:
+            raise BundleInstallError("The version changed or could not be verified. Try again.")
+        elif not allow_existing and (
+            installed or self._package_is_installed(bundle.package_name, target, token, log)
         ):
             raise InstalledPackageConflict(bundle.package_name)
         prepared = self._prepare_obb_sync(bundle, target, token, progress, log)
@@ -183,20 +274,46 @@ class AdbApkInstaller:
         try:
             self._activate_prepared_obbs(prepared, target, token, log)
             activated = True
-            token.raise_if_cancelled()
             progress(0.68, "Installing APK")
-            self._install_apk(bundle, target, token, progress, log)
+            # Killing adb cannot cancel a commit Android has already started.
+            token.raise_if_cancelled()
+            self._install_apk(bundle, target, CancellationToken(), progress, log)
             apk_installed = True
             progress(0.86, "APK installed • verifying package and OBB files")
+            # Once Android has accepted the APK, finish the key checkpoint even
+            # if cancellation was requested while pm install was running.
+            self._verify_package(bundle, target, CancellationToken(), progress, log)
+            if self.guard and profile:
+                progress(0.94, "Saving the verified app's update key")
+                self._save_key(serial, bundle, profile)
+            if token.is_cancelled():
+                raise BundleInstallError("Remaining file checks were cancelled.")
             self._verify_prepared_obbs(prepared, target, token, log)
-            self._verify_package(bundle.package_name, target, token, progress, log)
         except BundleInstallError as exc:
             exc.apk_installed = apk_installed
+            if apk_installed:
+                step = (
+                    "Retry verification." if bundle.obbs or bundle.extra_files
+                    else "Retry the installation to finish."
+                )
+                raise BundleInstallError(
+                    f"APK installed, verification incomplete: {exc} {step}",
+                    required_identity=profile.id if profile else "",
+                    apk_installed=True, failed_obbs=bundle.obbs,
+                    failed_extra_files=bundle.extra_files,
+                ) from exc
             if activated:
                 exc.failed_obbs = _rolled_back_sources(prepared, exc.failed_obbs)
             self._undo_after_failure(prepared, activated, target, log)
             raise
-        except Exception:
+        except Exception as exc:
+            if apk_installed:
+                raise BundleInstallError(
+                    f"APK installed. Check the headset and retry the update: {exc}",
+                    required_identity=profile.id if profile else "",
+                    apk_installed=True, failed_obbs=bundle.obbs,
+                    failed_extra_files=bundle.extra_files,
+                ) from exc
             self._undo_after_failure(prepared, activated, target, log)
             raise
         # The install is verified from here on: cleanup must never undo it, and a
@@ -205,25 +322,28 @@ class AdbApkInstaller:
         expected = {obb.name for obb in bundle.obbs} if bundle.obbs else None
         self._finish_obb_sync_safely(bundle, prepared, target, token, log, expected=expected)
         try:
-            self._sync_extra_files(bundle, target, token, progress, log)
+            self._sync_extra_files(
+                bundle, target, token, progress, log,
+                prune=not bundle.selected_as_apk and bundle.archive is None
+                and (bundle.root / "quest-renamer-report.json").is_file()
+                and bundle.manifest is not None,
+            )
         except BundleInstallError as exc:
             exc.apk_installed = True
             raise
+        except Exception as exc:
+            raise BundleInstallError(
+                f"APK installed, but checking the remaining files failed: {exc}",
+                apk_installed=True, failed_extra_files=bundle.auxiliary_files or (),
+            ) from exc
         progress(1.0, "Install verified")
         return BundleInstallResult(
             bundle.package_name,
             bundle.apk,
             self._installed_obbs(prepared),
             True,
-        )
-
-    @staticmethod
-    def _extra_files(bundle: BundleDraft) -> tuple[tuple[Path, str], ...]:
-        """Non-OBB files in the bundle's OBB folder with their path below it."""
-        folder = bundle.root / bundle.package_name
-        return tuple(
-            (path, path.relative_to(folder).as_posix())
-            for path in bundle.extra_files
+            verified_version=bundle.version_code,
+            saved_identity=profile.id if profile else "",
         )
 
     def _sync_extra_files(
@@ -233,16 +353,19 @@ class AdbApkInstaller:
         token: CancellationToken,
         progress: Callable[[float, str], None],
         log: Callable[[str], None],
+        *,
+        prune: bool = False,
     ) -> None:
-        """Push the other files of the OBB folder, skipping ones already identical."""
-        extras = self._extra_files(bundle)
-        remote_root = f"/sdcard/Android/obb/{bundle.package_name}"
+        """Sync companions to their own package tree, never replacing user app data."""
+        extras = bundle.extra_destinations()
         sizes = tuple(path.stat().st_size for path, _ in extras)
         total = sum(sizes)
         completed = 0
-        for index, (source, relative) in enumerate(extras, start=1):
-            token.raise_if_cancelled()
-            remote_path = f"{remote_root}/{relative}"
+        digests: dict[str, str] = {}
+        uploaded: set[str] = set()
+        cached: dict[str, str] = {}
+        for index, (source, destination) in enumerate(extras, start=1):
+            relative = destination.as_posix()
             size = sizes[index - 1]
 
             def report(
@@ -262,71 +385,138 @@ class AdbApkInstaller:
                     f"Extra file {number} of {len(extras)} • {name} • {detail}",
                 )
 
-            parent = remote_path.rsplit("/", 1)[0]
-            staged = f"{parent}/.qar-new-{uuid.uuid4().hex[:12]}-{source.name}"
             try:
-                # Never follow a pre-existing link out of this app's data directory.
-                ancestors = [remote_root]
-                for part in relative.split("/"):
-                    ancestors.append(ancestors[-1] + "/" + part)
-                guard = " || ".join(f"[ -L {shlex.quote(path)} ]" for path in ancestors)
-                links = self.runner.run(
-                    (*target, "shell", f"if {guard}; then echo QAR_SYMLINK; fi"),
-                    token=token,
-                    log=log,
-                )
-                if "QAR_SYMLINK" in links.output:
-                    raise BundleInstallError("The Quest destination contains a symbolic link.")
-                report(0.0, "Checking file")
-                local_hash = self._local_sha256(source, token)
-                if (
-                    self._remote_file_size(target, remote_path, token, log) == size
-                    and self._remote_sha256(target, remote_path, token, log) == local_hash
-                ):
-                    log(f"Extra file already matches on Quest: {relative}")
-                    report(1.0, "Already verified")
-                    completed += size
-                    continue
-                self.runner.run(
-                    (*target, "shell", "mkdir", "-p", shlex.quote(parent)), token=token, log=log
-                )
-                self._push_with_progress(target, source, staged, size, token, log, report)
-                verified = (
-                    self._remote_file_size(target, staged, token, log) == size
-                    and self._remote_sha256(target, staged, token, log) == local_hash
-                )
-                if not verified:
-                    raise BundleInstallError(f"The Quest did not receive {relative} intact.")
                 token.raise_if_cancelled()
-                self.runner.run(
-                    (
-                        *target,
-                        "shell",
-                        "mv",
-                        "-f",
-                        shlex.quote(staged),
-                        shlex.quote(remote_path),
-                    ),
-                    log=log,
+                if (index - 1) % _HASH_BATCH == 0:
+                    start = index - 1
+                    batch = islice(
+                        zip(extras, sizes, strict=True), start, start + _HASH_BATCH
+                    )
+                    paths = [
+                        f"{_REMOTE_ANDROID}/{path.as_posix()}"
+                        for (_, path), length in batch
+                        if length <= _HASH_BATCH_FILE_LIMIT
+                    ]
+                    cached = batch_hashes(self.runner, target, paths, token)
+                local_hash = self._local_sha256(source, token)
+                digests[relative] = local_hash
+                changed = cached.get(f"{_REMOTE_ANDROID}/{relative}") != local_hash and (
+                    self._sync_extra_file(
+                        source, destination, size, local_hash, target, token, log, report
+                    )
                 )
-                if (
-                    self._remote_file_size(target, remote_path, token, log) != size
-                    or self._remote_sha256(target, remote_path, token, log) != local_hash
-                ):
-                    raise BundleInstallError(f"Final verification failed for {relative}.")
-            except OperationCancelled:
-                self._remove_remote(target, staged, log)
-                raise
             except Exception as exc:
-                self._remove_remote(target, staged, log)
+                message = (
+                    "APK installed. Transfer stopped; retry the remaining game files."
+                    if isinstance(exc, OperationCancelled)
+                    else f"Extra file {relative} failed: {exc}"
+                )
                 raise BundleInstallError(
-                    f"Extra file {relative} failed: {exc}",
+                    message,
                     apk_installed=True,
-                    failed_extra_files=tuple(path for path, _ in extras[index - 1 :]),
+                    failed_extra_files=tuple(path for path, _ in extras[index - 1:]),
                 ) from exc
-            report(1.0, "Verified")
             completed += size
-            log(f"Copied OBB-folder file to Quest: {relative}")
+            if changed:
+                uploaded.add(relative)
+                log(f"Copied game file to Quest: {relative}")
+            report(1.0, "Verified" if changed else "Already verified")
+
+        if self.receipt_root and (digests or bundle.obbs):
+            try:
+                record_transfers(
+                    self.receipt_root, self.runner, target, bundle.package_name,
+                    digests, uploaded,
+                    prune and (bool(bundle.obbs) or any(k.startswith("obb/") for k in digests)),
+                    token, log,
+                )
+            except (ValueError, OSError, RuntimeError) as exc:
+                log(f"Install verified; skipping optional companion cleanup: {exc}")
+
+    def _sync_extra_file(
+        self,
+        source: Path,
+        destination: Path,
+        size: int,
+        local_hash: str,
+        target: tuple[Path, str, str],
+        token: CancellationToken,
+        log: Callable[[str], None],
+        report: Callable[[float, str], None],
+    ) -> bool:
+        """Put one companion file in place. Returns False if the Quest already had it."""
+        app_data = destination.parts[0] == "data"
+        relative = destination.as_posix()
+        remote_path = f"{_REMOTE_ANDROID}/{relative}"
+        parent = remote_path.rsplit("/", 1)[0]
+        self._reject_remote_links(relative, target, token, log)
+        report(0.0, "Checking file")
+        existing = self._remote_file_size(target, remote_path, token, log)
+        if (
+            existing == size
+            and self._remote_sha256(target, remote_path, token, log) == local_hash
+        ):
+            log(f"Extra file already matches on Quest: {relative}")
+            return False
+        if app_data and existing is not None:
+            raise BundleInstallError(
+                "Existing app data differs. It was left untouched to protect saves."
+            )
+        self.runner.run(
+            (*target, "shell", "mkdir", "-p", shlex.quote(parent)), token=token, log=log
+        )
+        staged = f"{parent}/.qar-new-{uuid.uuid4().hex[:12]}-{source.name}"
+        try:
+            self._push_with_progress(target, source, staged, size, token, log, report)
+            verified = (
+                self._remote_file_size(target, staged, token, log) == size
+                and self._remote_sha256(target, staged, token, log) == local_hash
+            )
+            if not verified:
+                raise BundleInstallError(f"The Quest did not receive {relative} intact.")
+            token.raise_if_cancelled()
+            self.runner.run(
+                (
+                    *target,
+                    "shell",
+                    "mv",
+                    "-n" if app_data else "-f",
+                    shlex.quote(staged),
+                    shlex.quote(remote_path),
+                ),
+                log=log,
+            )
+            if app_data and self._remote_file_size(target, staged, token, log) is not None:
+                raise BundleInstallError("The Quest already has data at this path.")
+            if (
+                self._remote_file_size(target, remote_path, token, log) != size
+                or self._remote_sha256(target, remote_path, token, log) != local_hash
+            ):
+                raise BundleInstallError(f"Final verification failed for {relative}.")
+        except Exception:
+            self._remove_remote(target, staged, log)
+            raise
+        return True
+
+    def _reject_remote_links(
+        self,
+        relative: str,
+        target: tuple[Path, str, str],
+        token: CancellationToken,
+        log: Callable[[str], None],
+    ) -> None:
+        """Never follow a pre-existing link out of this app's data directory."""
+        ancestors = [_REMOTE_ANDROID]
+        for part in relative.split("/"):
+            ancestors.append(ancestors[-1] + "/" + part)
+        guard = " || ".join(f"[ -L {shlex.quote(path)} ]" for path in ancestors)
+        links = self.runner.run(
+            (*target, "shell", f"if {guard}; then echo QAR_SYMLINK; fi"),
+            token=token,
+            log=log,
+        )
+        if "QAR_SYMLINK" in links.output:
+            raise BundleInstallError("The Quest destination contains a symbolic link.")
 
     def retry_obbs(
         self,
@@ -350,6 +540,16 @@ class AdbApkInstaller:
         target = self._validated_target(bundle, serial)
         if not bundle.obbs and not bundle.extra_files:
             raise BundleInstallError("There are no failed files to retry.")
+        required = bundle.required_identity
+        profile = None
+        if self.guard:
+            bundle, profile = self.guard.prepare(bundle, serial, token)
+            self._verify_package(bundle, target, token, progress, log)
+        if required:
+            if not profile or profile.id != required:
+                raise BundleInstallError("Restore the original update key before retrying.")
+            progress(0.03, "Saving the verified app's update key")
+            self._save_key(serial, bundle, profile)
         progress(0.04, "Preparing OBB retry")
         # A retry only sees a subset. Another required OBB might have the
         # same contents, so never move a different file into its place.
@@ -367,7 +567,7 @@ class AdbApkInstaller:
             raise
         try:
             self._verify_prepared_obbs(prepared, target, token, log)
-            self._verify_package(bundle.package_name, target, token, progress, log)
+            self._verify_package(bundle, target, token, progress, log)
         except BundleInstallError as exc:
             exc.apk_installed = True
             exc.failed_obbs = _rolled_back_sources(prepared, exc.failed_obbs)
@@ -387,6 +587,8 @@ class AdbApkInstaller:
             bundle.apk,
             self._installed_obbs(prepared),
             True,
+            verified_version=bundle.version_code,
+            saved_identity=required,
         )
 
     def uninstall_package(
@@ -459,7 +661,8 @@ class AdbApkInstaller:
         ticker.start()
         try:
             apk_result = self.runner.run(
-                (*target, "install", "-r", "-g", bundle.apk),
+                (*target, "install", "-r", "-g",
+                 *(("-d",) if bundle.confirmed_downgrade else ()), bundle.apk),
                 token=token,
                 log=log,
                 check=False,
@@ -471,7 +674,14 @@ class AdbApkInstaller:
             return
         reason = classify_install_failure(apk_result.output)
         if reason:
-            raise BundleInstallError(reason)
+            codes = {
+                match.group(1).upper() for line in apk_result.output
+                if (match := _INSTALL_FAILURE.search(line))
+            }
+            raise BundleInstallError(
+                reason, downgrade=not bundle.confirmed_downgrade
+                and codes == {"INSTALL_FAILED_VERSION_DOWNGRADE"}
+            )
         detail = next(
             (line.strip() for line in reversed(apk_result.output) if line.strip()),
             "",
@@ -484,6 +694,10 @@ class AdbApkInstaller:
         raise BundleInstallError("ADB finished without confirming a successful APK install.")
 
     def _validated_target(self, bundle: BundleDraft, serial: str) -> tuple[Path, str, str]:
+        try:
+            bundle.check_obb_links()
+        except (ValueError, OSError, RuntimeError) as exc:
+            raise BundleInstallError(f"Cannot read game data: {exc}") from exc
         if not bundle.apk.is_file() or bundle.apk.suffix.lower() != ".apk":
             raise BundleInstallError("The finished folder does not contain a readable APK.")
         if not is_valid_package_id(bundle.package_name):
@@ -530,156 +744,150 @@ class AdbApkInstaller:
         *,
         allow_reuse: bool,
     ) -> tuple[_PreparedObb, ...]:
-        remote_root = f"/sdcard/Android/obb/{bundle.package_name}"
-        transaction_id = uuid.uuid4().hex[:12]
         if not bundle.obbs:
             return ()
+        remote_root = f"/sdcard/Android/obb/{bundle.package_name}"
         token.raise_if_cancelled()
         progress(0.05, "Checking existing OBB files")
         self.runner.run((*target, "shell", "mkdir", "-p", remote_root), log=log)
-        self._remove_transaction_staging(bundle, target, log)
-        remote = self._remote_obbs(target, remote_root, token, log)
-        remote_digests: dict[str, str] = {}
-        used_remote: set[str] = set()
+        prior = self._remove_transaction_staging(bundle, target, log)
+        transaction = _ObbTransaction(
+            bundle, target, token, progress, log, remote_root,
+            self._remote_obbs(target, remote_root, token, log), allow_reuse,
+        )
+        sizes = [obb.stat().st_size for obb in bundle.obbs]
+        weight = sum(max(1, size) for size in sizes)
+        completed = 0
         prepared: list[_PreparedObb] = []
-        total = len(bundle.obbs)
-        bundle_names = {item.name for item in bundle.obbs}
-        for index, obb in enumerate(bundle.obbs, start=1):
+        for index, (obb, size) in enumerate(zip(bundle.obbs, sizes, strict=True), start=1):
             token.raise_if_cancelled()
-            remote_path = f"{remote_root}/{obb.name}"
-            size = obb.stat().st_size
-            remote_existed = obb.name in remote
-            progress(
-                0.06 + ((index - 1) / total) * 0.05,
-                f"Comparing OBB {index} of {total} • {obb.name}",
-            )
-            same_name = remote.get(obb.name)
-            local_hash = ""
-            if same_name is not None and same_name.size == size:
-                local_hash = self._local_sha256(obb, token)
-                remote_hash = self._remote_sha256(
-                    target, same_name.path, token, log, cache=remote_digests
-                )
-                if remote_hash and remote_hash == local_hash:
-                    log(f"OBB already matches on Quest; skipping transfer: {obb.name}")
-                    prepared.append(
-                        _PreparedObb(obb, remote_path, size, "unchanged", remote_existed=True)
-                    )
-                    used_remote.add(same_name.name)
-                    continue
-
-            reusable: _RemoteObb | None = None
-            for candidate in remote.values() if allow_reuse else ():
-                if (
-                    candidate.name in used_remote
-                    or candidate.name in bundle_names
-                    or candidate.size != size
-                ):
-                    continue
-                if not local_hash:
-                    local_hash = self._local_sha256(obb, token)
-                candidate_hash = self._remote_sha256(
-                    target, candidate.path, token, log, cache=remote_digests
-                )
-                if candidate_hash and candidate_hash == local_hash:
-                    reusable = candidate
-                    break
-            if reusable is not None:
-                log(
-                    f"Reusing identical Quest OBB without uploading: "
-                    f"{reusable.name} -> {obb.name}"
-                )
-                used_remote.add(reusable.name)
-                prepared.append(
-                    _PreparedObb(
-                        obb,
-                        remote_path,
-                        size,
-                        "renamed on Quest",
-                        reused_path=reusable.path,
-                        backup_path=f"{remote_path}.qar-old-{transaction_id}-{index}",
-                        remote_existed=remote_existed,
-                    )
-                )
-                continue
-
-            staged = f"{remote_root}/.qar-new-{transaction_id}-{index}-{obb.name}"
-            base_progress = 0.12 + ((index - 1) / total) * 0.46
-            span = 0.46 / total
-            progress(base_progress, self._copy_label(index, total, obb.name, size))
-
-            def report_push(
-                fraction: float,
-                detail: str,
-                *,
-                base: float = base_progress,
-                span: float = span,
-                index: int = index,
-                name: str = obb.name,
-                size: int = size,
-            ) -> None:
-                progress(
-                    base + span * fraction,
-                    self._copy_label(index, total, name, size, detail),
-                )
-
-            try:
-                self._push_with_progress(target, obb, staged, size, token, log, report_push)
-                token.raise_if_cancelled()
-                remote_size = self._remote_file_size(target, staged, token, log)
-            except OperationCancelled:
-                self._remove_remote(target, staged, log)
-                raise
-            except Exception as exc:
-                self._remove_remote(target, staged, log)
-                remaining = tuple(bundle.obbs[index - 1 :])
-                raise BundleInstallError(
-                    f"OBB transfer failed for {obb.name}: {exc}",
-                    failed_obbs=remaining,
-                ) from exc
-            local_size = obb.stat().st_size
-            if remote_size != local_size:
-                self._remove_remote(target, staged, log)
-                remaining = tuple(bundle.obbs[index - 1 :])
-                raise BundleInstallError(
-                    f"Quest reported the wrong size for {obb.name}.",
-                    failed_obbs=remaining,
-                )
-            progress(
-                base_progress + span * 0.98,
-                f"Verifying uploaded OBB {index} of {total} • {obb.name}",
-            )
-            if not local_hash:
-                local_hash = self._local_sha256(obb, token)
-            remote_hash = self._remote_sha256(target, staged, token, log)
-            if not remote_hash:
-                self._remove_remote(target, staged, log)
-                remaining = tuple(bundle.obbs[index - 1 :])
-                raise BundleInstallError(
-                    f"The Quest could not verify the SHA-256 checksum for {obb.name}.",
-                    failed_obbs=remaining,
-                )
-            if remote_hash != local_hash:
-                self._remove_remote(target, staged, log)
-                remaining = tuple(bundle.obbs[index - 1 :])
-                raise BundleInstallError(
-                    f"The uploaded OBB did not match the source file: {obb.name}.",
-                    failed_obbs=remaining,
-                )
-            log(f"Verified uploaded OBB with SHA-256: {obb.name}")
-            prepared.append(
-                _PreparedObb(
-                    obb,
-                    remote_path,
-                    local_size,
-                    "uploaded",
-                    staged_path=staged,
-                    backup_path=f"{remote_path}.qar-old-{transaction_id}-{index}",
-                    remote_existed=remote_existed,
-                )
-            )
+            prepared.append(self._prepare_obb(transaction, _ObbStep(
+                index, obb, size,
+                base=0.06 + 0.54 * completed / weight,
+                span=0.54 * max(1, size) / weight,
+            )))
+            completed += max(1, size)
         progress(0.62, "OBB set prepared safely")
-        return tuple(prepared)
+        # Only remove old-version backups when their active file is actually pruned.
+        other = tuple((name, path) for name, paths in prior.items() for path in paths)
+        return tuple(
+            replace(item, prior_backups=tuple(prior.get(item.source.name, ())),
+                    other_backups=other if index == 0 else ())
+            for index, item in enumerate(prepared)
+        )
+
+    def _prepare_obb(self, transaction: _ObbTransaction, step: _ObbStep) -> _PreparedObb:
+        """Keep, reuse or upload one OBB without touching the active file."""
+        tx = transaction
+        name = step.source.name
+        tx.progress(
+            step.base, f"Comparing OBB {step.index} of {len(tx.bundle.obbs)} • {name}"
+        )
+        remote_path = f"{tx.remote_root}/{name}"
+        existing = tx.remote.get(name)
+        local_hash = ""
+        if existing is not None and existing.size == step.size:
+            local_hash = self._local_sha256(step.source, tx.token)
+            if self._matches_remote(tx, existing, local_hash):
+                tx.log(f"OBB already matches on Quest; skipping transfer: {name}")
+                tx.used.add(existing.name)
+                return _PreparedObb(
+                    step.source, remote_path, step.size, "unchanged", remote_existed=True
+                )
+        reusable, local_hash = self._find_reusable_obb(tx, step, local_hash)
+        backup_path = f"{remote_path}.qar-old-{tx.id}-{step.index}"
+        if reusable is not None:
+            tx.log(f"Reusing identical Quest OBB without uploading: {reusable.name} -> {name}")
+            tx.used.add(reusable.name)
+            return _PreparedObb(
+                step.source, remote_path, step.size, "renamed on Quest",
+                reused_path=reusable.path,
+                backup_path=backup_path,
+                remote_existed=existing is not None,
+            )
+        staged = self._upload_obb(tx, step, local_hash)
+        return _PreparedObb(
+            step.source, remote_path, step.source.stat().st_size, "uploaded",
+            staged_path=staged,
+            backup_path=backup_path,
+            remote_existed=existing is not None,
+        )
+
+    def _matches_remote(
+        self, transaction: _ObbTransaction, candidate: _RemoteObb, local_hash: str
+    ) -> bool:
+        remote_hash = self._remote_sha256(
+            transaction.target, candidate.path, transaction.token, transaction.log,
+            cache=transaction.digests,
+        )
+        return bool(remote_hash) and remote_hash == local_hash
+
+    def _find_reusable_obb(
+        self, transaction: _ObbTransaction, step: _ObbStep, local_hash: str
+    ) -> tuple[_RemoteObb | None, str]:
+        """Find the same contents under an old name; also return the hash if computed."""
+        if not transaction.allow_reuse:
+            return None, local_hash
+        wanted = {item.name for item in transaction.bundle.obbs}
+        for candidate in transaction.remote.values():
+            if (
+                candidate.name in transaction.used
+                or candidate.name in wanted
+                or candidate.size != step.size
+            ):
+                continue
+            local_hash = local_hash or self._local_sha256(step.source, transaction.token)
+            if self._matches_remote(transaction, candidate, local_hash):
+                return candidate, local_hash
+        return None, local_hash
+
+    def _upload_obb(
+        self, transaction: _ObbTransaction, step: _ObbStep, local_hash: str
+    ) -> str:
+        """Push one OBB to a staging name, verify it there and return that path."""
+        tx = transaction
+        name = step.source.name
+        total = len(tx.bundle.obbs)
+        staged = f"{tx.remote_root}/.qar-new-{tx.id}-{step.index}-{name}"
+
+        def report(fraction: float, detail: str) -> None:
+            tx.progress(
+                step.base + step.span * fraction * 0.97,
+                self._copy_label(step.index, total, name, step.size, detail),
+            )
+
+        def rejected(message: str) -> BundleInstallError:
+            self._remove_remote(tx.target, staged, tx.log)
+            return BundleInstallError(
+                message, failed_obbs=tuple(tx.bundle.obbs[step.index - 1:])
+            )
+
+        tx.progress(step.base, self._copy_label(step.index, total, name, step.size))
+        try:
+            self._push_with_progress(
+                tx.target, step.source, staged, step.size, tx.token, tx.log, report
+            )
+            tx.token.raise_if_cancelled()
+            remote_size = self._remote_file_size(tx.target, staged, tx.token, tx.log)
+        except OperationCancelled:
+            self._remove_remote(tx.target, staged, tx.log)
+            raise
+        except Exception as exc:
+            raise rejected(f"OBB transfer failed for {name}: {exc}") from exc
+        if remote_size != step.source.stat().st_size:
+            raise rejected(f"Quest reported the wrong size for {name}.")
+        tx.progress(
+            step.base + step.span * 0.98,
+            f"Verifying uploaded OBB {step.index} of {total} • {name}",
+        )
+        local_hash = local_hash or self._local_sha256(step.source, tx.token)
+        remote_hash = self._remote_sha256(tx.target, staged, tx.token, tx.log)
+        if not remote_hash:
+            raise rejected(f"The Quest could not verify the SHA-256 checksum for {name}.")
+        if remote_hash != local_hash:
+            raise rejected(f"The uploaded OBB did not match the source file: {name}.")
+        tx.log(f"Verified uploaded OBB with SHA-256: {name}")
+        return staged
 
     def _push_with_progress(
         self,
@@ -701,6 +909,7 @@ class AdbApkInstaller:
             started = time.monotonic()
             last_bytes = 0
             last_time = started
+            rate = 0.0
             # Wait before the first probe so short pushes never spawn extra commands.
             while not stop.wait(_PUSH_PROGRESS_INTERVAL):
                 try:
@@ -710,13 +919,18 @@ class AdbApkInstaller:
                 if current is None or size <= 0:
                     continue
                 now = time.monotonic()
-                rate = (current - last_bytes) / max(0.001, now - last_time)
+                current = min(size, max(last_bytes, current))
+                sample_rate = (current - last_bytes) / max(0.001, now - last_time)
+                rate = 0.7 * rate + 0.3 * sample_rate if rate else sample_rate
                 last_bytes, last_time = current, now
                 fraction = min(1.0, current / size)
                 detail = f"{current / 1024**2:.0f} MB of {size / 1024**2:.0f} MB"
-                if rate > 0:
+                if rate > 0 and sample_rate > 0:
                     remaining = (size - current) / rate
                     detail += f" • {format_transfer_rate(rate)} • {format_eta(remaining)}"
+                    detail += " on this file"
+                elif current < size:
+                    detail += " • Waiting for transfer…"
                 if not stop.is_set():
                     report(fraction, detail)
 
@@ -738,7 +952,8 @@ class AdbApkInstaller:
         bundle: BundleDraft,
         target: tuple[Path, str, str],
         log: Callable[[str], None],
-    ) -> None:
+    ) -> dict[str, list[str]]:
+        prior: dict[str, list[str]] = {}
         remote_root = f"/sdcard/Android/obb/{bundle.package_name}"
         # "-a" is required: staged files are dotfiles, which ls hides by default.
         result = self.runner.run(
@@ -758,11 +973,18 @@ class AdbApkInstaller:
                 continue
             original = parked.group(1)
             if original in names:
-                stale.append(f"{remote_root}/{name}")
+                prior.setdefault(original, []).append(f"{remote_root}/{name}")
                 continue
+            if any(
+                other != name and other.startswith(original + ".qar-old-")
+                and _PARKED_NAME.fullmatch(other) for other in names
+            ):
+                raise BundleInstallError(
+                    f"Several backups exist for {original}. Check the Quest folder first."
+                )
             # An interrupted activation left only the parked original; put it back.
             log(f"Restoring OBB parked by an interrupted install: {original}")
-            self.runner.run(
+            restored = self.runner.run(
                 (
                     *target,
                     "shell",
@@ -773,8 +995,11 @@ class AdbApkInstaller:
                 log=log,
                 check=False,
             )
+            if restored.returncode:
+                raise BundleInstallError(f"Reconnect the Quest to restore {original}.")
         if stale:
             self._remove_remote_many(target, stale, log)
+        return prior
 
     def _activate_prepared_obbs(
         self,
@@ -887,6 +1112,7 @@ class AdbApkInstaller:
         backups = [
             item.backup_path for item in prepared if item.backup_path and item.remote_existed
         ]
+        backups.extend(path for item in prepared for path in item.prior_backups)
         if backups:
             self._remove_remote_many(target, backups, log)
         if expected is None:
@@ -910,6 +1136,11 @@ class AdbApkInstaller:
                     f"Removing obsolete versioned OBB after verified update: {remote_item.name}"
                 )
                 obsolete.append(remote_item.path)
+                if prepared:
+                    obsolete.extend(
+                        path for name, path in prepared[0].other_backups
+                        if name == remote_item.name
+                    )
         if obsolete:
             self._remove_remote_many(target, obsolete, log)
 
@@ -919,35 +1150,35 @@ class AdbApkInstaller:
         target: tuple[Path, str, str],
         log: Callable[[str], None],
     ) -> None:
+        failures: list[str] = []
+
+        def restore(source: str, destination: str) -> bool:
+            try:
+                result = self.runner.run(
+                    (*target, "shell", "mv", shlex.quote(source), shlex.quote(destination)),
+                    log=log, check=False,
+                )
+                if result.returncode == 0:
+                    return True
+            except (OSError, RuntimeError) as exc:
+                log(f"Could not restore {source}: {exc}")
+            failures.append(source)
+            return False
+
         for item in reversed(prepared):
             if item.action == "unchanged":
                 continue
-            if item.reused_path:
-                self.runner.run(
-                    (
-                        *target,
-                        "shell",
-                        "mv",
-                        shlex.quote(item.remote_path),
-                        shlex.quote(item.reused_path),
-                    ),
-                    log=log,
-                    check=False,
-                )
-            else:
-                self._remove_remote(target, item.remote_path, log)
+            if item.reused_path and not restore(item.remote_path, item.reused_path):
+                continue
             if item.remote_existed and item.backup_path:
-                self.runner.run(
-                    (
-                        *target,
-                        "shell",
-                        "mv",
-                        shlex.quote(item.backup_path),
-                        shlex.quote(item.remote_path),
-                    ),
-                    log=log,
-                    check=False,
-                )
+                restore(item.backup_path, item.remote_path)
+            elif not item.reused_path:
+                self._remove_remote(target, item.remote_path, log)
+        if failures:
+            raise BundleInstallError(
+                "OBB recovery incomplete. Reconnect the Quest and check the backups: "
+                + ", ".join(failures)
+            )
 
     def _remove_staged_obbs(
         self,
@@ -1100,7 +1331,7 @@ class AdbApkInstaller:
 
     def _verify_package(
         self,
-        package_name: str,
+        bundle: BundleDraft,
         target: tuple[Path, str, str],
         token: CancellationToken,
         progress: Callable[[float, str], None],
@@ -1108,8 +1339,33 @@ class AdbApkInstaller:
     ) -> None:
         token.raise_if_cancelled()
         progress(0.94, "Verifying installed package")
+        package_name = bundle.package_name
         if not self._package_is_installed(package_name, target, token, log):
             raise BundleInstallError("The Quest did not report the package after installation.")
+        if bundle.version_code.isdecimal():
+            actual = self._installed_version(package_name, target, token, log)
+            if not actual:
+                raise BundleInstallError("The Quest could not confirm the installed version.")
+            if int(actual) != int(bundle.version_code):
+                raise BundleInstallError(
+                    f"Expected version {bundle.version_code} of {package_name}, "
+                    f"but the Quest reported {actual}."
+                )
+
+    def _installed_version(
+        self,
+        package_name: str,
+        target: tuple[Path, str, str],
+        token: CancellationToken,
+        log: Callable[[str], None],
+    ) -> str:
+        result = self.runner.run(
+            (*target, "shell", "pm", "list", "packages", "--show-versioncode", package_name),
+            token=token, log=log, check=False,
+        )
+        if result.returncode:
+            return ""
+        return parse_user_package_versions("\n".join(result.output)).get(package_name, "")
 
     def _package_is_installed(
         self,

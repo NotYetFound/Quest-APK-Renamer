@@ -47,10 +47,11 @@ Button {
               : control.hovered ? (control.danger ? "#7a3b39" : control.primary ? "#408bca" : "#2d2d34")
               : control.danger ? "#6a3533"
               : control.primary ? "#3580c2"
+              : control.highlighted ? "#203449"
               : control.quiet ? "transparent"
               : "#26262c"
         border.width: control.activeFocus || !(control.primary || control.danger || control.quiet) ? 1 : 0
-        border.color: control.activeFocus ? "#7fb2dd" : "#3f3f49"
+        border.color: control.activeFocus ? "#7fb2dd" : control.highlighted ? "#4778a2" : "#3f3f49"
 
         Behavior on color { ColorAnimation { duration: 100 } }
     }

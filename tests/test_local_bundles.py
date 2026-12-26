@@ -1,7 +1,9 @@
 import tempfile
 import unittest
+import zipfile
 from pathlib import Path
 
+from quest_renamer.domain.operations import CancellationToken, OperationCancelled
 from quest_renamer.infrastructure.local_bundles import (
     BundleSelectionError,
     LocalBundleInspector,
@@ -9,6 +11,137 @@ from quest_renamer.infrastructure.local_bundles import (
 
 
 class LocalBundleTests(unittest.TestCase):
+    def test_mac_zip_uses_cache_ignores_metadata_and_cleans_up_on_cancel(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            archive = Path(tmp) / "game.zip"
+            cache = Path(tmp) / "cache"
+            with zipfile.ZipFile(archive, "w") as z:
+                z.writestr("__MACOSX/Game/._Game.apk", b"metadata")
+                z.writestr(".DS_Store", b"metadata")
+                z.writestr("README.txt", b"how to play")
+                z.writestr("Game\\", b"")
+                z.writestr("Game/Game.apk", b"a" * 2_000_000)
+                z.writestr("Game/._Game.apk", b"metadata")
+            inspector = LocalBundleInspector(cache)
+            token = CancellationToken()
+            with self.assertRaises(OperationCancelled):
+                inspector.inspect_apk(
+                    archive, token=token, progress=lambda *_: token.cancel()
+                )
+            self.assertEqual(list(cache.iterdir()), [])
+            bundle = inspector.inspect_apk(archive)
+            self.assertTrue(bundle.root.is_relative_to(cache.resolve()))
+            (bundle.root / "._Game.apk").touch()
+            self.assertEqual(inspector.inspect_folder(bundle.root).apk.name, "Game.apk")
+            bundle.workspace.cleanup()
+
+    def test_zip_rejects_escapes_duplicate_targets_and_multiple_apks(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            archive = Path(temporary) / "source.zip"
+            for bad in ("../outside", "/absolute", r"C:\file", "second.apk", "GAME.APK"):
+                with self.subTest(entry=bad):
+                    with zipfile.ZipFile(archive, "w") as z:
+                        z.writestr("game.apk", b"apk")
+                        z.writestr(bad, b"bad")
+                    with self.assertRaises(ValueError):
+                        LocalBundleInspector().inspect_apk(archive)
+
+    def test_wrapped_data_with_and_without_manifest(self) -> None:
+        inspector = LocalBundleInspector()
+        package = "com.example.game"
+        for wrapper in ("obb", "Android/obb", "ANDROID/OBB"):
+            with self.subTest(wrapper=wrapper), tempfile.TemporaryDirectory() as temp:
+                root = Path(temp).resolve()
+                apk = root / "game.apk"
+                apk.touch()
+                data = root / wrapper / package
+                data.mkdir(parents=True)
+                asset = data / "Level 1.OBB"
+                asset.touch()
+                other = data.parent / "com.other.app"
+                other.mkdir()
+                (other / "unrelated.obb").touch()
+                initial = inspector.inspect_folder(root)
+                analyzed = inspector.apply_apk_identity(initial, package)
+                self.assertEqual(analyzed.obbs, (asset,))
+                (root / "release.manifest").write_text(
+                    f"Game Name;Package Name\nGame;{package}\n"
+                )
+                self.assertEqual(inspector.inspect_apk(apk).obbs, (asset,))
+                with self.assertRaisesRegex(BundleSelectionError, "do not match"):
+                    inspector.apply_apk_identity(inspector.inspect_apk(apk), "com.other.app")
+                (data / "main.1.com.other.game.obb").touch()
+                with self.assertRaisesRegex(BundleSelectionError, "mismatched"):
+                    inspector.inspect_folder(root)
+
+    def test_multiple_data_roots_report_both_paths_without_moving_files(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            (root / "game.apk").touch()
+            package = "com.example.game"
+            folders = (root / package, root / "obb" / package)
+            for folder in folders:
+                folder.mkdir(parents=True)
+                (folder / "level.dat").touch()
+            inspector = LocalBundleInspector()
+            with self.assertRaisesRegex(BundleSelectionError, "Multiple game data") as error:
+                inspector.apply_apk_identity(inspector.inspect_folder(root), package)
+            for folder in folders:
+                self.assertIn(str(folder.relative_to(root)), str(error.exception))
+                self.assertTrue((folder / "level.dat").exists())
+
+    def test_linked_obb_keeps_logical_name_and_rejects_retarget(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp).resolve() / "game"
+            root.mkdir()
+            apk = root / "game.apk"
+            apk.touch()
+            original = root.parent / "external.obb"
+            original.write_bytes(b"original")
+            link = root / "main.1.com.example.game.obb"
+            try:
+                link.symlink_to(original)
+            except OSError:
+                self.skipTest("Symlinks unavailable")
+            inspector = LocalBundleInspector()
+            bundle = inspector.apply_apk_identity(
+                inspector.inspect_apk(apk), "com.example.game"
+            )
+            self.assertEqual(bundle.obbs, (link,))
+            bundle.check_obb_links()
+            link.unlink()
+            link.symlink_to(root.parent / "other.obb")
+            # The name only proves ownership once the APK's app ID is known.
+            unread = inspector.inspect_apk(apk)
+            with self.assertRaises(BundleSelectionError):
+                inspector.apply_apk_identity(unread, "com.example.game")
+            link.resolve().touch()
+            with self.assertRaises(ValueError):
+                bundle.check_obb_links()
+            self.assertEqual(original.read_bytes(), b"original")
+
+    def test_external_obb_only_through_explicit_link(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp) / "game"
+            root.mkdir()
+            apk = root / "game.apk"
+            apk.touch()
+            external = root.parent / "obb" / "com.example.game"
+            external.mkdir(parents=True)
+            (external / "main.1.com.example.game.obb").touch()
+            (external / "notes.txt").touch()
+            inspector = LocalBundleInspector()
+            for linked in (False, True):
+                if linked:
+                    try:
+                        (root / "obb").symlink_to(external.parent, target_is_directory=True)
+                    except OSError:
+                        self.skipTest("Symlinks unavailable")
+                result = inspector.apply_apk_identity(inspector.inspect_apk(apk), external.name)
+                self.assertEqual(len(result.obbs), int(linked))
+                self.assertEqual(result.extra_files, ())
+                result.check_obb_links()
+
     def test_package_folder_accepts_spaced_puzzle_names(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)

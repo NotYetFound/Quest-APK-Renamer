@@ -191,7 +191,8 @@ def parse_signature_details(
                     else "",
                 )
             )
-    verified = bool(
+    failed = bool(error or re.search(r"\b(?:not verified|verification failed)\b", output, re.I))
+    verified = not failed and bool(
         schemes
         or re.search(
             r"(?:file-signature\s+verified|signature\s+(?:is\s+valid|verified)|"
@@ -248,6 +249,8 @@ def inspect_signer_identity(
         token=token,
         check=False,
     )
+    if result.returncode:
+        return None
     return parse_signature_details("\n".join(result.output), registry).identity
 
 

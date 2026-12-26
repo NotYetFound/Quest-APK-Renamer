@@ -93,9 +93,10 @@ class FileDialogController(QObject):
         if kind == "folder":
             dialog.setFileMode(QFileDialog.FileMode.Directory)
             dialog.setOption(QFileDialog.Option.ShowDirsOnly, True)
-        elif kind == "apks":
-            dialog.setFileMode(QFileDialog.FileMode.ExistingFiles)
-            dialog.setNameFilters(["Android packages (*.apk *.APK)", "All files (*)"])
+        elif kind in {"apks", "game"}:
+            mode = QFileDialog.FileMode
+            dialog.setFileMode(mode.ExistingFiles if kind == "apks" else mode.ExistingFile)
+            dialog.setNameFilters(["Game files (*.apk *.APK *.zip *.ZIP)", "All files (*)"])
         elif kind == "archive":
             dialog.setFileMode(QFileDialog.FileMode.ExistingFile)
             dialog.setNameFilters(["Quest APK Renamer Library (*.qarlib)", "All files (*)"])
@@ -228,7 +229,8 @@ class FileDialogController(QObject):
 
     @Slot(str, str, str)
     def chooseApk(self, purpose: str, title: str, initial: str = "") -> None:
-        paths = self._pick("apk", title, initial)
+        kind: PickerKind = "game" if purpose in {"game", "libraryUpdate"} else "apk"
+        paths = self._pick(kind, title, initial)
         if paths:
             self.fileSelected.emit(purpose, QUrl.fromLocalFile(str(paths[0])))
         else:

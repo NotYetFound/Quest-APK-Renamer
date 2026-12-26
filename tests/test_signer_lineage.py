@@ -111,6 +111,15 @@ class SignerLineageTests(unittest.TestCase):
                 assert identity is not None
                 self.assertEqual(identity.id, expected)
 
+    def test_failed_signature_takes_priority_over_positive_output(self) -> None:
+        output = "Verified using v2 scheme: true"
+        self.assertFalse(parse_signature_details(output, (), error="Failed").verified)
+        self.assertFalse(parse_signature_details(output + "\nNot verified", ()).verified)
+        registry = load_signer_registry(
+            Path(__file__).parents[1] / "src/quest_renamer/resources/known-signers.json"
+        )
+        self.assertEqual(identify_signer("CN=JFrog", None, registry).id, "unknown")
+
     def test_signature_details_parse_schemes_and_certificate_hashes(self) -> None:
         registry = load_signer_registry(
             Path(__file__).parents[1]

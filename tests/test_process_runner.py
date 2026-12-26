@@ -11,10 +11,23 @@ from quest_renamer.infrastructure.process_runner import (
     CommandTimedOut,
     OperationCancelled,
     ProcessRunner,
+    _private_launch,
 )
 
 
 class ProcessRunnerTests(unittest.TestCase):
+    def test_private_arguments_are_removed_after_launch(self) -> None:
+        secret = "dummy pass #123"
+        for raw in (
+            ("java", "-jar", "signer.jar", "--ksPass", secret),
+            ("keytool", "-list", "-storepass", secret),
+        ):
+            with _private_launch(raw, {secret}) as argv:
+                self.assertNotIn(secret, argv)
+                path = Path(argv[-1].removeprefix("@"))
+                self.assertIn(secret, path.read_text(encoding="utf-8"))
+            self.assertFalse(path.exists())
+
     def test_output_is_streamed_and_returned(self) -> None:
         logged: list[str] = []
         result = ProcessRunner().run(

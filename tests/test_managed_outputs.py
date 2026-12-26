@@ -7,10 +7,36 @@ from quest_renamer.domain.models import BundleDraft
 from quest_renamer.infrastructure.managed_outputs import (
     ManagedOutputError,
     inspect_managed_output,
+    verify_build_inventory,
 )
 
 
 class ManagedOutputTests(unittest.TestCase):
+    def test_legacy_manifest_requires_exact_report_extras(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            apk = root / "game.apk"
+            apk.write_bytes(b"apk")
+            package = "com.example.game"
+            (root / package).mkdir()
+            extra = root / package / "assets.bin"
+            extra.write_bytes(b"data")
+            (root / "release.manifest").write_text("#filelist\nf;./game.apk;3\n")
+            report = {
+                "application": {"name": "Quest APK Renamer", "version": "1.5.0"},
+                "packages": {"output": package},
+                "extra_files": [f"{package}/assets.bin"],
+            }
+            (root / "quest-renamer-report.json").write_text(json.dumps(report))
+            bundle = BundleDraft(root, apk, package_name=package)
+            self.assertIn("Older build", verify_build_inventory(bundle))
+            (root / package / "unexpected").touch()
+            with self.assertRaises(ManagedOutputError):
+                verify_build_inventory(bundle)
+            extra.unlink()
+            with self.assertRaises(ManagedOutputError):
+                verify_build_inventory(bundle)
+
     def _output(self, root: Path) -> Path:
         output = root / "Game — Development"
         output.mkdir()

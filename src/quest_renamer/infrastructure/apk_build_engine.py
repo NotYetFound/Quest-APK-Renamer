@@ -22,13 +22,18 @@ from quest_renamer.domain.signers import (
     describe_previous_signer,
     rename_signature_text,
 )
+from quest_renamer.infrastructure.apk_analyzer import ApktoolAnalyzer
+from quest_renamer.infrastructure.apk_payload import ApkPayload, split_payload
+from quest_renamer.infrastructure.apk_verification import certificate_digest
 from quest_renamer.infrastructure.app_icons import (
     cache_decoded_app_icon,
     decoded_app_label,
 )
 from quest_renamer.infrastructure.app_label import AppLabelError, apply_app_label
 from quest_renamer.infrastructure.build_recovery import (
+    Moves,
     clear_build_recovery,
+    restore_moved_files,
     write_build_recovery,
 )
 from quest_renamer.infrastructure.bundle_output import (
@@ -39,6 +44,7 @@ from quest_renamer.infrastructure.bundle_output import (
     write_release_manifest,
 )
 from quest_renamer.infrastructure.game_fixes import GameFixContext, fixes_for
+from quest_renamer.infrastructure.in_place import movable_files
 from quest_renamer.infrastructure.older_firmware_patch import (
     PATCH_ID,
     OlderFirmwarePatchError,
@@ -51,6 +57,8 @@ from quest_renamer.infrastructure.process_runner import (
     ProcessRunner,
 )
 from quest_renamer.infrastructure.signing_identity import (
+    SIGNING_KEYS_IN_USE,
+    PendingKeys,
     SigningIdentityError,
     SigningIdentityStore,
 )
@@ -120,6 +128,8 @@ def activate_source_replacement(
     source: Path,
     staging: Path,
     move_to_trash: Callable[[Path], None] | None = None,
+    recovery_record: Path | None = None,
+    moves: Moves = (),
 ) -> Path | None:
     """Swap a verified sibling build into place and restore on activation failure."""
     source = source.resolve(strict=False)
@@ -132,6 +142,11 @@ def activate_source_replacement(
         raise BuildError("The source or verified replacement folder is no longer available.")
 
     recovery = _unique_recovery_path(source, "Source Backup")
+    if recovery_record:
+        write_build_recovery(
+            recovery_record, staging=staging, source=source, output=source, backup=recovery,
+            moves=moves,
+        )
     os.replace(source, recovery)
     try:
         os.replace(staging, source)
@@ -167,6 +182,28 @@ def activate_source_replacement(
     return visible_recovery
 
 
+@contextmanager
+def _undo_moves_on_failure(
+    record: Path | None, staging: Path, log: LogCallback
+) -> Iterator[None]:
+    """Give the source folder its files back if an in-place rename cannot finish."""
+    try:
+        yield
+    except BaseException as error:
+        if record is not None:
+            try:
+                restored = restore_moved_files(record, staging)
+            except OSError as exc:
+                raise BuildError(
+                    f"{error} Some game files could not be moved back. They are safe in "
+                    f"{staging}. Restart the app to try again. Reason: {exc}",
+                    partial_output=staging,
+                ) from error
+            if restored:
+                log(f"Moved {restored} game file(s) back to the source folder.")
+        raise
+
+
 class StagedApkBuildEngine:
     def __init__(
         self,
@@ -178,6 +215,7 @@ class StagedApkBuildEngine:
         older_firmware_asset: Path | None = None,
         move_to_trash: Callable[[Path], None] | None = None,
         recovery_record: Path | None = None,
+        verifier: ApktoolAnalyzer | None = None,
     ) -> None:
         self.toolchain = toolchain
         self.signing_root = signing_root
@@ -186,6 +224,36 @@ class StagedApkBuildEngine:
         self.older_firmware_asset = older_firmware_asset
         self.move_to_trash = move_to_trash
         self.recovery_record = recovery_record
+        self.verifier = verifier
+
+    def _move_files(
+        self,
+        moves: list[tuple[Path, Path]],
+        staging: Path,
+        source_root: Path,
+        output: Path,
+        token: CancellationToken,
+        progress: ProgressCallback,
+        log: LogCallback,
+    ) -> Moves:
+        """Save the whole plan, then move the files. The caller undoes a failure."""
+        if not moves:
+            return ()
+        assert self.recovery_record is not None
+        planned = tuple(
+            (original.parent.resolve() / original.name, staged) for original, staged in moves
+        )
+        write_build_recovery(
+            self.recovery_record,
+            staging=staging, source=source_root, output=output, moves=planned,
+        )
+        for index, (original, staged) in enumerate(planned, start=1):
+            token.raise_if_cancelled()
+            progress(0.955, f"Moving game file {index} of {len(planned)} • {original.name}")
+            staged.parent.mkdir(parents=True, exist_ok=True)
+            os.replace(original, staged)
+        log(f"Moved {len(planned)} game file(s) into the renamed folder without copying.")
+        return planned
 
     def build(
         self,
@@ -195,18 +263,34 @@ class StagedApkBuildEngine:
         progress: ProgressCallback | None = None,
         log: LogCallback | None = None,
     ) -> BuildResult:
-        token = token or CancellationToken()
-        progress = progress or (lambda _value, _message: None)
-        log = log or (lambda _message: None)
-        if not self.toolchain.build_ready:
+        with SIGNING_KEYS_IN_USE:
+            return self._build(
+                request,
+                token or CancellationToken(),
+                progress or (lambda _value, _message: None),
+                log or (lambda _message: None),
+            )
+
+    def _build(
+        self,
+        request: BuildRequest,
+        token: CancellationToken,
+        progress: ProgressCallback,
+        log: LogCallback,
+    ) -> BuildResult:
+        if not self.toolchain.analysis_ready or (
+            request.sign_apk and not self.toolchain.build_ready
+        ):
             raise BuildError(
                 "; ".join(self.toolchain.problems) or "Build tools are unavailable."
             )
         assert self.toolchain.java is not None
-        assert self.toolchain.keytool is not None
         assert self.toolchain.apktool is not None
-        assert self.toolchain.signer is not None
         token.raise_if_cancelled()
+        try:
+            request.source.check_obb_links()
+        except (ValueError, OSError, RuntimeError) as exc:
+            raise BuildError(f"Cannot read game data: {exc}") from exc
         if not request.source.package_name:
             raise BuildError(
                 "The source package ID is unknown; analyze the APK before building."
@@ -216,6 +300,8 @@ class StagedApkBuildEngine:
             raise BuildError("A linked output folder cannot be replaced safely.")
         output = request.output_root.resolve(strict=False)
         source_root = request.source.root.resolve(strict=False)
+        if request.source.archive and request.source.archive.is_relative_to(output):
+            raise BuildError("The output folder cannot contain the ZIP archive.")
         existing_output = None
         if request.replace_output:
             if request.replace_source or not output.is_dir():
@@ -223,7 +309,7 @@ class StagedApkBuildEngine:
             existing_output = output.stat()
         if request.replace_source:
             if output != source_root:
-                raise BuildError("Source replacement must target the exact source folder.")
+                raise BuildError("Renaming in place must use the exact source folder.")
             if not source_root.is_dir() or request.source.apk.parent.resolve() != source_root:
                 raise BuildError("The selected source is not a safe, direct game folder.")
             try:
@@ -274,10 +360,35 @@ class StagedApkBuildEngine:
 
         try:
             progress(0.03, "Preparing isolated workspace")
-            with _build_workspace(self.cache_root, log) as work:
+            with (
+                _undo_moves_on_failure(self.recovery_record, staging, log),
+                _build_workspace(self.cache_root, log) as work,
+            ):
                 decoded = work / "decoded"
                 unsigned = work / f"{request.package_name}-unsigned.apk"
                 signed = work / "signed"
+
+                # Game-specific fixes run only for an exactly matching source
+                # package, and only when the package ID actually changes.
+                active_fixes = (
+                    fixes_for(request.source.package_name)
+                    if request.package_name != request.source.package_name
+                    else ()
+                )
+                source_apk = request.source.apk
+                payload: ApkPayload | None = None
+                if not active_fixes and not request.patches:
+                    # Fixes and patches edit game data, so they need all of it decoded.
+                    progress(0.04, "Checking game data")
+                    payload = split_payload(
+                        source_apk,
+                        request.source.package_name,
+                        work / "code" / source_apk.name,
+                        token,
+                    )
+                if payload is not None:
+                    source_apk = work / "code" / source_apk.name
+                    log(f"Keeping {len(payload.names)} game data file(s) exactly as they are.")
 
                 progress(0.06, "Decoding APK")
                 self.runner.run(
@@ -289,7 +400,7 @@ class StagedApkBuildEngine:
                         "-f",
                         "-p",
                         framework,
-                        request.source.apk,
+                        source_apk,
                         "-o",
                         decoded,
                     ),
@@ -318,6 +429,7 @@ class StagedApkBuildEngine:
                         token=token,
                         log=log,
                         rename_java_packages=request.rename_java_packages,
+                        payload=payload.references if payload is not None else None,
                     )
                     if rewrite.changed_occurrences == 0:
                         raise BuildError(
@@ -330,13 +442,6 @@ class StagedApkBuildEngine:
                     request.package_name,
                     token,
                     log,
-                )
-                # Game-specific fixes run only for an exactly matching source
-                # package, and only when the package ID actually changes.
-                active_fixes = (
-                    fixes_for(request.source.package_name)
-                    if request.package_name != request.source.package_name
-                    else ()
                 )
                 rewritten_by_fixes: set[str] = set()
                 for game_fix in active_fixes:
@@ -393,10 +498,15 @@ class StagedApkBuildEngine:
                 )
                 if not unsigned.is_file():
                     raise BuildError("Apktool completed but did not produce a rebuilt APK.")
+                if payload is not None:
+                    progress(0.60, "Adding game data")
+                    payload.restore(unsigned, token)
 
                 built_apk = unsigned
                 signing_identity = None
                 if request.sign_apk:
+                    assert self.toolchain.keytool is not None
+                    assert self.toolchain.signer is not None
                     progress(0.63, "Preparing signing identity")
                     previous_signer = describe_previous_signer(request.source.signer_identity)
                     signing_dname = None
@@ -413,13 +523,8 @@ class StagedApkBuildEngine:
                             f"previously signed by {previous_signer[0]} "
                             f"({previous_signer[1]})."
                         )
-                    identity_root = (
-                        self.signing_root
-                        / "pending-identities"
-                        / profile_id(
-                            request.source.package_name,
-                            request.package_name,
-                        )
+                    identity_root = PendingKeys(self.signing_root).folder(
+                        profile_id(request.source.package_name, request.package_name)
                     )
                     identity_store = SigningIdentityStore(
                         identity_root,
@@ -476,20 +581,39 @@ class StagedApkBuildEngine:
                     if not candidates:
                         raise BuildError("The signer completed but did not produce an APK.")
                     built_apk = candidates[0]
-                    progress(0.78, "Verifying APK signature")
-                    self.runner.run(
-                        (
-                            self.toolchain.java,
-                            "-jar",
-                            self.toolchain.signer,
-                            "--apks",
-                            built_apk,
-                            "--onlyVerify",
-                        ),
-                        token=token,
-                        log=log,
-                    )
+                    if self.verifier is None:
+                        progress(0.78, "Verifying APK signature")
+                        self.runner.run(
+                            (
+                                self.toolchain.java,
+                                "-jar",
+                                self.toolchain.signer,
+                                "--apks",
+                                built_apk,
+                                "--onlyVerify",
+                            ),
+                            token=token,
+                            log=log,
+                        )
 
+                apk_hash = ""
+                if self.verifier:
+                    # Reads the app ID, checks the signature and hashes the APK in one pass.
+                    progress(0.78, "Verifying the finished APK")
+                    actual = self.verifier.analyze(built_apk, token=token)
+                    if actual.package_name != request.package_name:
+                        raise BuildError("The rebuilt APK has the wrong app ID.")
+                    if signing_identity and not actual.certificate_sha256:
+                        raise BuildError("The rebuilt APK's signature could not be verified.")
+                    if signing_identity and actual.certificate_sha256 != certificate_digest(
+                        self.verifier, signing_identity, token
+                    ):
+                        raise BuildError("The rebuilt APK does not match the signing key.")
+                    request = replace(
+                        request,
+                        source=replace(request.source, version_code=actual.version_code),
+                    )
+                    apk_hash = actual.sha256
                 progress(0.83, "Saving APK")
                 apk_output = staging / f"{request.package_name}.apk"
 
@@ -500,23 +624,43 @@ class StagedApkBuildEngine:
                         f"Saving APK • {_format_bytes(copied)} of {_format_bytes(total)}",
                     )
 
-                apk_hash = copy_file(
-                    built_apk,
-                    apk_output,
-                    token=token,
-                    progress=report_apk_copy,
-                    hash_output=True,
-                )
+                if apk_hash and built_apk.stat().st_dev == staging.stat().st_dev:
+                    os.replace(built_apk, apk_output)
+                else:
+                    copied_hash = copy_file(
+                        built_apk,
+                        apk_output,
+                        token=token,
+                        progress=report_apk_copy,
+                        hash_output=True,
+                    )
+                    if apk_hash and copied_hash != apk_hash:
+                        raise BuildError("The finished APK changed while it was being saved.")
+                    apk_hash = copied_hash
 
+                # Moving needs the recovery record, so without one everything is copied.
+                movable = (
+                    set(movable_files(request)) if self.recovery_record is not None else set()
+                )
+                moves: list[tuple[Path, Path]] = []
                 obb_outputs: list[Path] = []
                 if request.copy_obbs and request.source.obbs:
-                    total_bytes = sum(path.stat().st_size for path in request.source.obbs)
+                    total_bytes = sum(
+                        path.stat().st_size
+                        for path in request.source.obbs
+                        if path not in movable
+                    )
                     completed = 0
                     for index, (source_obb, planned) in enumerate(
                         zip(request.source.obbs, planned_obbs, strict=True),
                         start=1,
                     ):
                         destination = staging / planned.relative_to(output)
+                        obb_outputs.append(destination)
+                        if source_obb in movable:
+                            movable.remove(source_obb)
+                            moves.append((source_obb, destination))
+                            continue
                         base = completed
 
                         def report_copy(
@@ -549,17 +693,21 @@ class StagedApkBuildEngine:
                                 )
                             )
                         completed += source_obb.stat().st_size
-                        obb_outputs.append(destination)
 
                 extra_outputs: list[Path] = []
                 extras = extra_package_files(request) if request.copy_obbs else ()
                 for index, (source_extra, relative) in enumerate(extras, start=1):
+                    destination = staging / relative
+                    extra_outputs.append(destination)
+                    if source_extra in movable:
+                        movable.remove(source_extra)
+                        moves.append((source_extra, destination))
+                        continue
                     progress(
                         0.95 + 0.005 * (index - 1) / len(extras),
-                        f"Copying OBB-folder file {index} of {len(extras)} • "
+                        f"Copying extra file {index} of {len(extras)} • "
                         f"{source_extra.name}",
                     )
-                    destination = staging / relative
 
                     def report_extra_copy(
                         copied: int,
@@ -578,9 +726,20 @@ class StagedApkBuildEngine:
                     copy_file(
                         source_extra, destination, token=token, progress=report_extra_copy
                     )
-                    extra_outputs.append(destination)
-                if extra_outputs:
-                    log(f"Copied {len(extra_outputs)} non-OBB file(s) from the OBB folder.")
+                copied_extras = len(extra_outputs) - sum(
+                    destination in extra_outputs for _source, destination in moves
+                )
+                if copied_extras:
+                    log(f"Copied {copied_extras} additional game file(s).")
+                if request.replace_source:
+                    # Check before anything leaves the source folder.
+                    if request.source.root.resolve() != source_root:
+                        raise BuildError("The source folder changed during the build.")
+                    if problem := source_replacement_problem(request):
+                        raise BuildError(problem)
+                saved_moves = self._move_files(
+                    moves, staging, source_root, output, token, progress, log
+                )
                 if rewritten_by_fixes:
                     rewrite = replace(
                         rewrite,
@@ -621,20 +780,19 @@ class StagedApkBuildEngine:
 
             recovery: Path | None = None
             if request.replace_source:
-                if request.source.root.resolve() != source_root:
-                    raise BuildError("The source folder changed during the build.")
-                if problem := source_replacement_problem(request):
-                    raise BuildError(problem)
-                progress(0.99, "Activating verified replacement")
-                recovery = activate_source_replacement(
-                    source_root,
-                    staging,
-                    self.move_to_trash,
-                )
+                progress(0.99, "Renaming the folder in place")
+                with _undo_moves_on_failure(self.recovery_record, staging, log):
+                    recovery = activate_source_replacement(
+                        source_root,
+                        staging,
+                        self.move_to_trash,
+                        self.recovery_record,
+                        saved_moves,
+                    )
                 if recovery is None:
-                    log("Previous source moved to Trash after the verified swap.")
+                    log("Original APK and leftover files moved to Trash after the swap.")
                 else:
-                    log(f"Trash was unavailable; previous source kept as: {recovery.name}")
+                    log(f"Trash was unavailable; original files kept as: {recovery.name}")
             elif existing_output is not None:
                 current_output = request.output_root.lstat()
                 if (
@@ -647,7 +805,9 @@ class StagedApkBuildEngine:
                         "The existing output changed during the build. It was not replaced."
                     )
                 progress(0.99, "Activating verified output")
-                recovery = activate_source_replacement(output, staging, self.move_to_trash)
+                recovery = activate_source_replacement(
+                    output, staging, self.move_to_trash, self.recovery_record
+                )
             else:
                 if output.exists():
                     output.rmdir()  # Preflight only permits an existing empty directory.

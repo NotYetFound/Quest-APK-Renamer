@@ -6,7 +6,9 @@ import hashlib
 import json
 import os
 import secrets
+import shutil
 import stat
+import threading
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
@@ -73,6 +75,51 @@ def signing_identity_is_incomplete(root: Path) -> bool:
     except OSError:
         return False
     return False
+
+
+# Held for a whole build, so a key is never cleaned up while it is signing an APK.
+SIGNING_KEYS_IN_USE = threading.Lock()
+
+
+class PendingKeys:
+    """Keys made for new renames, kept until a headset is confirmed to have them."""
+
+    def __init__(self, signing_root: Path) -> None:
+        self.root = signing_root / "pending-identities"
+
+    def folder(self, profile_id: str) -> Path:
+        return self.root / profile_id
+
+    def sweep(self) -> None:
+        """Finish deleting removed keys that a locked file kept behind."""
+        for removed in tuple(self.root.glob(".*.removed")):
+            shutil.rmtree(removed, ignore_errors=True)
+
+    def discard(self, profile_id: str, keystore: Path, metadata: Path) -> bool:
+        """Delete this rename's key if it matches the pair read back from the headset."""
+        folder = self.folder(profile_id)
+        # Another key for the same rename may belong to a build that isn't installed yet.
+        if keystore.parent == folder or not SIGNING_KEYS_IN_USE.acquire(blocking=False):
+            return False
+        try:
+            keys = tuple(folder.rglob("*.p12"))
+            if not keys or any(
+                key.read_bytes() != keystore.read_bytes()
+                or key.with_name(
+                    METADATA_NAME if key.name == KEYSTORE_NAME else f"{key.stem}.json"
+                ).read_bytes() != metadata.read_bytes()
+                for key in keys
+            ):
+                return False
+            # Move the folder first: an interrupted delete must not leave half a key.
+            removed = folder.with_name(f".{folder.name}.{secrets.token_hex(4)}.removed")
+            os.replace(folder, removed)
+            shutil.rmtree(removed, ignore_errors=True)  # sweep() retries a locked file.
+            return True
+        except OSError:
+            return False
+        finally:
+            SIGNING_KEYS_IN_USE.release()
 
 
 class SigningIdentityStore:

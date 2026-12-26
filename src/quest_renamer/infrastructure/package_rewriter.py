@@ -16,6 +16,7 @@ from pathlib import Path
 from quest_renamer.domain.build import PackageRewriteReport
 from quest_renamer.domain.operations import CancellationToken
 from quest_renamer.domain.package_ids import is_valid_package_id
+from quest_renamer.infrastructure.apk_payload import PayloadReferences
 from quest_renamer.infrastructure.reference_scanner import (
     MAX_SCAN_SIZE,
     PackagePatterns,
@@ -291,6 +292,7 @@ def replace_package_references(
     token: CancellationToken,
     log: Callable[[str], None] | None = None,
     rename_java_packages: bool = False,
+    payload: PayloadReferences | None = None,
 ) -> PackageRewriteReport:
     """Rewrite identity references to ``old`` inside Android technical files.
 
@@ -300,13 +302,15 @@ def replace_package_references(
     package. Game data (assets, native libraries, compiled code) is scanned and
     reported but never modified. Token boundaries guarantee that
     ``com.example.gamepad`` is left alone when ``com.example.game`` is renamed.
+    ``payload`` reports the game data that was scanned without being decoded.
     """
+    payload = payload or PayloadReferences()
     if not is_valid_package_id(old):
         raise ValueError("The source package ID is empty or invalid; nothing was rewritten.")
     if not is_valid_package_id(new):
         raise ValueError("The new package ID is empty or invalid; nothing was rewritten.")
     patterns = PackagePatterns.for_package(old, collect_java_paths(decoded, old))
-    jni_libraries = find_jni_libraries(decoded, old, token)
+    jni_libraries = (*find_jni_libraries(decoded, old, token), *payload.jni_libraries)
     if rename_java_packages and jni_libraries:
         raise ValueError(
             "Renaming the Java packages would break this app: its native code binds to "
@@ -324,7 +328,7 @@ def replace_package_references(
     changed_occurrences = 0
     namespace_references = 0
     qualified_components = 0
-    preserved: list[str] = []
+    preserved: list[str] = [*payload.preserved_files]
     # The walk yields the root manifest before descending into res/ and smali*/.
     aliases: dict[bytes, bytes] = {}
 

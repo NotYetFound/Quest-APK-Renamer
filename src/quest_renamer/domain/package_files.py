@@ -9,7 +9,15 @@ from pathlib import Path
 from quest_renamer.domain.package_ids import is_valid_package_id
 
 
-def package_extra_files(root: Path, package: str) -> tuple[Path, ...]:
+def app_data_folders(root: Path, package: str) -> tuple[Path, Path]:
+    return root / "data" / package, root / "Android" / "data" / package
+
+
+def package_extra_files(
+    root: Path, package: str, *, include_obbs: bool = False,
+    skipped: list[Path] | None = None,
+) -> tuple[Path, ...]:
+    """Regular files in one package tree. Links are never followed, only noted."""
     if not package:
         return ()
     if package != package.strip() or not is_valid_package_id(package):
@@ -29,15 +37,24 @@ def package_extra_files(root: Path, package: str) -> tuple[Path, ...]:
             validate_extra_path(directory, folder)
         with os.scandir(directory) as entries:
             for entry in entries:
-                if entry.is_symlink():
+                if mac_metadata(entry.name):
                     continue
                 # Windows junctions and other reparse points can redirect a traversal.
-                if os.name == "nt" and _is_link(entry.stat(follow_symlinks=False)):
+                if entry.is_symlink() or (
+                    os.name == "nt" and _is_link(entry.stat(follow_symlinks=False))
+                ):
+                    # A direct OBB link is supported and handled with the other OBBs.
+                    if skipped is not None and (
+                        include_obbs or directory != folder
+                        or not entry.name.lower().endswith(".obb")
+                    ):
+                        skipped.append(directory / entry.name)
                     continue
                 if entry.is_dir(follow_symlinks=False):
                     pending.append(directory / entry.name)
-                elif not entry.name.lower().endswith(".obb") and entry.is_file(
-                    follow_symlinks=False
+                elif entry.is_file(follow_symlinks=False) and (
+                    include_obbs or directory != folder
+                    or not entry.name.lower().endswith(".obb")
                 ):
                     found.append(directory / entry.name)
     return tuple(sorted(found))
@@ -47,6 +64,10 @@ def _is_link(info: os.stat_result) -> bool:
     return stat.S_ISLNK(info.st_mode) or bool(
         getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
     )
+
+
+def mac_metadata(name: str) -> bool:
+    return name in {"__MACOSX", ".DS_Store"} or name.startswith("._")
 
 
 def validate_extra_path(path: Path, folder: Path) -> str:

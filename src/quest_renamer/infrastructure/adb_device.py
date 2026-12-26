@@ -370,7 +370,7 @@ class AdbDeviceService:
         target = (str(adb), "-s", record.serial)
         model = self._models.get(record.serial, "")
         if not model:
-            model = record.attributes.get("model", "Quest").replace("_", " ")
+            model = record.attributes.get("model", "Unknown device").replace("_", " ")
             try:
                 model_result = self._command(
                     (*target, "shell", "getprop", "ro.product.model")
@@ -382,6 +382,14 @@ class AdbDeviceService:
             if len(self._models) > 16:
                 self._models.clear()
             self._models[record.serial] = model
+
+        if (record.serial != self.preferred_serial and not _looks_like_quest(record)
+                and not any(word in model.casefold() for word in ("quest", "oculus"))):
+            return DeviceSnapshot(
+                False, status="multiple",
+                detail="This device isn't recognized as a Quest. Select it to confirm.",
+                candidates=((record.serial, model),),
+            )
 
         free_bytes = None
         try:

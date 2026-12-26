@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import shutil
+from contextlib import suppress
 from pathlib import Path
 
 from quest_renamer.domain.models import (
@@ -16,6 +17,7 @@ from quest_renamer.domain.obb_names import ObbNameError, renamed_obb_filenames
 from quest_renamer.domain.package_ids import package_id_error
 from quest_renamer.domain.preflight import PreflightResult
 from quest_renamer.domain.replacement import source_replacement_problem
+from quest_renamer.infrastructure.in_place import movable_files
 from quest_renamer.infrastructure.older_firmware_patch import PATCH_ID
 
 MIB = 1024 * 1024
@@ -61,10 +63,12 @@ class AutomaticPreflight:
         self,
         *,
         tools_ready: bool,
+        unsigned_ready: bool = False,
         tool_problems: tuple[str, ...] = (),
         cache_root: Path | None = None,
     ) -> None:
         self.tools_ready = tools_ready
+        self.unsigned_ready = unsigned_ready
         self.tool_problems = tool_problems
         # Where apktool decodes and the signer writes; may be a different drive
         # from the output folder and must be checked separately.
@@ -145,12 +149,14 @@ class AutomaticPreflight:
         output_detail = "A separate output folder is available."
         output = request.output_root.resolve(strict=False)
         source_root = source.root.resolve(strict=False)
-        if request.replace_source:
+        if source.archive and source.archive.is_relative_to(output):
+            output_problem = "The output folder cannot contain the ZIP archive."
+        elif request.replace_source:
             output_detail = (
-                "The result will be verified before the source folder is swapped safely."
+                "The new APK will be verified before the source folder is renamed in place."
             )
             if output != source_root:
-                output_problem = "Source replacement must use the exact source folder."
+                output_problem = "Renaming in place must use the exact source folder."
             else:
                 output_problem = source_replacement_problem(request)
         elif _same_or_inside(output, source_root):
@@ -173,13 +179,14 @@ class AutomaticPreflight:
         )
 
         tools_detail = "; ".join(self.tool_problems)
+        ready = self.tools_ready or (not request.sign_apk and self.unsigned_ready)
         checks.append(
             ReadinessCheck(
                 "tools",
                 "Build tools",
-                CheckState.PASSED if self.tools_ready else CheckState.FAILED,
+                CheckState.PASSED if ready else CheckState.FAILED,
                 "Pinned build tools passed integrity checks."
-                if self.tools_ready
+                if ready
                 else tools_detail or "Required build tools are unavailable.",
             )
         )
@@ -191,7 +198,18 @@ class AutomaticPreflight:
             checks.append(
                 ReadinessCheck("extra_files", "Extra game files", CheckState.FAILED, str(exc))
             )
-        host_required = _host_space_requirement(apk_size, obb_size) if apk_exists else 0
+        if request.copy_obbs and (link_warning := source.skipped_links_warning):
+            checks.append(
+                ReadinessCheck(
+                    "linked_files", "Linked game data", CheckState.WARNING, link_warning
+                )
+            )
+        copied_size = obb_size
+        if request.replace_source and not output_problem:
+            # The checks above already report files that cannot be read.
+            with suppress(OSError, ValueError):
+                copied_size -= sum(path.stat().st_size for path in movable_files(request))
+        host_required = _host_space_requirement(apk_size, copied_size) if apk_exists else 0
         host_state = CheckState.PASSED
         host_detail = "There is enough working space on this computer."
         try:
@@ -200,7 +218,7 @@ class AutomaticPreflight:
             # APK and OBB copies land in the output. Check each drive for its share,
             # or the combined amount when both are on the same filesystem.
             cache_required = (apk_size * 6 + 256 * MIB) if apk_exists else 0
-            output_required = (int(apk_size * 1.25) + obb_size) if apk_exists else 0
+            output_required = (int(apk_size * 1.25) + copied_size) if apk_exists else 0
             cache_probe = (
                 _existing_ancestor(self.cache_root) if self.cache_root is not None else None
             )
@@ -249,4 +267,6 @@ class AutomaticPreflight:
             quest_detail = "The finished game may not fit on the connected Quest."
         checks.append(ReadinessCheck("quest_space", "Quest space", quest_state, quest_detail))
 
-        return PreflightResult(tuple(checks), host_required, quest_required)
+        return PreflightResult(
+            tuple(checks), host_required, quest_required, in_place=request.replace_source
+        )

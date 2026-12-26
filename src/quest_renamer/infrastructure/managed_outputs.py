@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import csv
 import json
 from dataclasses import dataclass
 from pathlib import Path
@@ -24,6 +25,61 @@ class ManagedOutput:
     apk_name: str
     total_size: int
     file_count: int
+
+
+def _legacy_extras_match(bundle: BundleDraft, planned: dict[str, int]) -> bool:
+    """1.5.0 and 1.5.1 listed companion files only in the build report."""
+    report = bundle.root / "quest-renamer-report.json"
+    if report.is_symlink():
+        raise ManagedOutputError("The build report cannot be a link.")
+    try:
+        payload = json.loads(report.read_text(encoding="utf-8"))
+    except ValueError:
+        payload = None
+    app = payload.get("application") if isinstance(payload, dict) else None
+    if (isinstance(app, dict) and app.get("name") == "Quest APK Renamer"
+            and app.get("version") in ("1.5.0", "1.5.1")):
+        extras = payload.get("extra_files")
+        packages = payload.get("packages")
+        expected = sorted(p.relative_to(bundle.root).as_posix() for p in bundle.extra_files)
+        if (not isinstance(packages, dict) or packages.get("output") != bundle.package_name
+                or not isinstance(extras, list) or not all(isinstance(x, str) for x in extras)
+                or sorted(extras) != expected):
+            raise ManagedOutputError("Older build report doesn't match the game files.")
+        return bool(planned) and set(planned) == set(expected)
+    return False
+
+
+def verify_build_inventory(bundle: BundleDraft) -> str:
+    """Compare a complete install plan with our published file list, never opening
+    a path supplied by the manifest. Partial retries have their own pinned subset.
+    """
+    if not (bundle.root / "quest-renamer-report.json").is_file():
+        return ""
+    manifest = bundle.root / "release.manifest"
+    if not manifest.is_file() or manifest.is_symlink():
+        raise ManagedOutputError("The finished folder needs its original release.manifest.")
+    planned = {
+        path.relative_to(bundle.root).as_posix(): path.stat().st_size
+        for path in (bundle.apk, *bundle.obbs, *bundle.extra_files)
+    }
+    with manifest.open(encoding="utf-8-sig", newline="") as handle:
+        rows = csv.reader(handle, delimiter=";")
+        if not any(row == ["#filelist"] for row in rows):
+            raise ManagedOutputError("The finished folder has no file list. Rebuild it.")
+        for row in rows:
+            if not row or row[0] in ("type", "d"):
+                continue
+            if len(row) != 3 or row[0] != "f" or not row[2].isdecimal():
+                raise ManagedOutputError("The finished folder has an invalid file list.")
+            name = row[1].removeprefix("./")
+            if planned.pop(name, None) != int(row[2]):
+                raise ManagedOutputError(f"Missing or changed build file: {name}. Rebuild it.")
+    if _legacy_extras_match(bundle, planned):
+        return "Older build: extra files checked by name only against the build report."
+    if planned:
+        raise ManagedOutputError(f"Unexpected build file: {next(iter(planned))}. Rebuild it.")
+    return ""
 
 
 def inspect_managed_output(
@@ -92,7 +148,10 @@ def inspect_managed_output(
             path = root / name
             if (
                 Path(name).is_absolute() or ".." in path.parts
-                or not path.is_relative_to(root / package_name)
+                or not (
+                    path.is_relative_to(root / package_name)
+                    or path.is_relative_to(root / "Android" / "data" / package_name)
+                )
             ):
                 raise ManagedOutputError("Unexpected data path in the build report.")
             files.add(path)

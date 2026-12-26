@@ -23,8 +23,13 @@ class ReleaseTests(unittest.TestCase):
         self.assertEqual(parse_release_version("v1.4.0"), ReleaseVersion(1, 4, 0))
 
     def test_legacy_out_of_sequence_tags_keep_their_published_order(self) -> None:
-        self.assertEqual(parse_release_version("v1.8.0"), ReleaseVersion(1, 1, 0))
-        self.assertEqual(parse_release_version("v1.9.0"), ReleaseVersion(1, 2, 0))
+        for minor in (8, 9):
+            stable = parse_release_version(f"v1.{minor}.0")
+            self.assertEqual(stable, ReleaseVersion(1, minor, 0))
+            self.assertEqual(
+                parse_release_version(f"v1.{minor}.0-beta.1"),
+                parse_release_version(f"v1.{minor - 7}.0-beta.1"),
+            )
 
     def test_selection_uses_full_release_channel_and_ignores_drafts(self) -> None:
         result = select_latest_release(

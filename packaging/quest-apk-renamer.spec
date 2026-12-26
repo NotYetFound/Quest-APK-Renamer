@@ -1,6 +1,7 @@
 # -*- mode: python ; coding: utf-8 -*-
 
 import os
+import re
 import sys
 from pathlib import Path
 
@@ -16,6 +17,13 @@ target_arch = os.environ.get("MACOS_TARGET_ARCH") or None
 codesign_identity = os.environ.get("MACOS_CODESIGN_IDENTITY") or None
 
 datas = collect_data_files("quest_renamer")
+tag = os.environ.get("GITHUB_REF_NAME", "")
+if os.environ.get("GITHUB_REF_TYPE") == "tag" and re.fullmatch(
+    r"v\d+\.\d+\.\d+-(?:alpha|beta|rc|preview)\.\d+", tag
+):
+    marker = runtime_dir / "preview-version.txt"
+    marker.write_text(tag[1:], encoding="ascii")
+    datas.append((str(marker), "quest_renamer"))
 for source, destination in (
     (runtime_dir / "java", "quest_renamer/runtime/java"),
     (runtime_dir / "platform-tools", "quest_renamer/runtime/platform-tools"),

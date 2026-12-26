@@ -125,6 +125,19 @@ class AdbDeviceTests(unittest.TestCase):
         self.assertEqual(snapshot.status, "permission")
         self.assertIn("udev", snapshot.detail)
 
+    def test_single_phone_requires_confirmation(self) -> None:
+        def run(args: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+            if "devices" in args:
+                return completed(args, "List of devices attached\nABC device model:Pixel\n")
+            return completed(args, "Pixel\n" if "getprop" in args else "")
+
+        service = AdbDeviceService(adb=Path("/fake/adb"), run=run)
+        phone = service.snapshot()
+        self.assertFalse(phone.connected)
+        self.assertEqual(phone.candidates, (("ABC", "Pixel"),))
+        service.set_preferred_serial("ABC")
+        self.assertTrue(service.snapshot().connected)
+
     def test_connected_headset_reports_model_and_free_space(self) -> None:
         def fake_run(args: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
             if args[-2:] == ["getprop", "ro.product.model"]:

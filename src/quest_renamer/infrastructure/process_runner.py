@@ -8,11 +8,12 @@ import re
 import signal
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from collections import deque
-from collections.abc import Callable, Sequence
-from contextlib import suppress
+from collections.abc import Callable, Iterator, Sequence
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -94,6 +95,48 @@ class CommandResult:
     output: tuple[str, ...]
 
 
+@contextmanager
+def _private_launch(
+    command: tuple[str, ...], secrets: set[str],
+) -> Iterator[tuple[str, ...]]:
+    """Keep signing passwords out of process listings and diagnostic commands."""
+    if not secrets:
+        yield command
+        return
+    flags = {
+        "-storepass", "-keypass", "-srcstorepass", "-srckeypass",
+        "-deststorepass", "-destkeypass",
+    }
+    with tempfile.TemporaryDirectory() as folder:
+        args = list(command)
+        for i, value in enumerate(command):
+            if i and value in secrets and command[i - 1] in flags:
+                path = Path(folder) / f"pass-{i}"
+                path.write_text(value, encoding="utf-8")
+                args[i - 1] += ":file"
+                args[i] = str(path)
+        if "-jar" in command and "--ksPass" in command:
+            # Keep paths on the native command line. The Java launcher decodes
+            # @files using a platform-dependent charset, not -Dfile.encoding.
+            jar = args.index("-jar")
+            public = args[jar + 2:]
+            lines = ["at.favre.tools.apksigner.SignTool"]
+            for flag in ("--ksPass", "--ksKeyPass"):
+                if flag not in public:
+                    continue
+                index = public.index(flag)
+                value = public[index + 1]
+                if not value.isascii() or not value.isprintable():
+                    raise ValueError("The signing tool needs a printable ASCII password.")
+                escaped = value.replace("\\", "\\\\").replace('"', '\\"')
+                lines.extend((flag, f'"{escaped}"'))
+                del public[index:index + 2]
+            path = Path(folder) / "sign.args"
+            path.write_text("\n".join(lines), encoding="ascii")
+            args = [*args[:jar], "-cp", args[jar + 1], "@" + str(path), *public]
+        yield tuple(args)
+
+
 class ProcessRunner:
     def __init__(self, *, default_timeout: float = 30 * 60) -> None:
         if default_timeout <= 0:
@@ -111,8 +154,17 @@ class ProcessRunner:
         check: bool = True,
         timeout: float | None = None,
     ) -> CommandResult:
-        command = tuple(str(value) for value in arguments)
         secrets = {value for value in (secret_values or set()) if value}
+        raw = tuple(str(value) for value in arguments)
+        with _private_launch(raw, secrets) as command:
+            return self._execute(command, cwd, token, log, secrets, check, timeout)
+
+    def _execute(
+        self, arguments: tuple[str, ...], cwd: Path | None, token: CancellationToken | None,
+        log: Callable[[str], None] | None, secrets: set[str], check: bool,
+        timeout: float | None,
+    ) -> CommandResult:
+        command = tuple("<hidden>" if value in secrets else value for value in arguments)
         token = token or CancellationToken()
         token.raise_if_cancelled()
         deadline_seconds = self.default_timeout if timeout is None else timeout
@@ -127,7 +179,7 @@ class ProcessRunner:
             creationflags = int(getattr(subprocess, "CREATE_NO_WINDOW", 0)) | int(
                 getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
             )
-        launch = _with_java_encoding(command)
+        launch = _with_java_encoding(arguments)
         process = subprocess.Popen(
             launch,
             cwd=cwd,

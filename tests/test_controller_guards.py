@@ -223,7 +223,7 @@ class ControllerGuardTests(unittest.TestCase):
             self.assertEqual(installer.retry_calls, 0)
             self.assertFalse(controller.canRetryObbs)
 
-    def test_signing_conflicts_offer_uninstall_and_reinstall(self) -> None:
+    def test_signing_conflicts_never_offer_uninstall(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             finished = self._finished_folder(root)
@@ -241,13 +241,11 @@ class ControllerGuardTests(unittest.TestCase):
             )
 
             controller.installFinishedFolder(QUrl.fromLocalFile(str(finished)))
-            self._wait_until(lambda: suggestions)
+            self._wait_until(lambda: not controller.isBusy)
             controller.confirmUninstallAndReinstall()
-            self._wait_until(lambda: "Install verified" in controller.notice)
-
-            self.assertEqual(suggestions, ["com.example.game"])
-            self.assertEqual(installer.uninstalled, ["com.example.game"])
-            self.assertEqual(installer.install_calls, 2)
+            self.assertEqual(suggestions, [])
+            self.assertEqual(installer.uninstalled, [])
+            self.assertEqual(installer.install_calls, 1)
 
     def test_unexpected_installer_exceptions_release_the_busy_state(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:

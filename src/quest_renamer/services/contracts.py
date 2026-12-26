@@ -24,7 +24,10 @@ ProgressCallback = Callable[[float, str], None]
 
 class BundleInspector(Protocol):
     def inspect_folder(self, folder: Path) -> BundleDraft: ...
-    def inspect_apk(self, apk: Path) -> BundleDraft: ...
+    def inspect_apk(
+        self, apk: Path, *, token: CancellationToken | None = None,
+        progress: ProgressCallback | None = None,
+    ) -> BundleDraft: ...
     def apply_apk_identity(
         self,
         bundle: BundleDraft,
@@ -79,6 +82,10 @@ class BuildEngine(Protocol):
 
 
 class BundleInstaller(Protocol):
+    def verify_replacement(
+        self, bundle: BundleDraft, serial: str, token: CancellationToken
+    ) -> None: ...
+
     def install_bundle(
         self,
         bundle: BundleDraft,

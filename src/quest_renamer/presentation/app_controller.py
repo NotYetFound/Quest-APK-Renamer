@@ -23,6 +23,8 @@ from quest_renamer.domain.installation import (
     BundleInstallError,
     BundleInstallResult,
     InstalledPackageConflict,
+    InstallFailure,
+    describe_install_failure,
 )
 from quest_renamer.domain.models import BuildRequest, BundleDraft, DeviceSnapshot
 from quest_renamer.domain.operations import CancellationToken, OperationCancelled
@@ -38,7 +40,10 @@ from quest_renamer.infrastructure.adb_device import AdbDeviceService
 from quest_renamer.infrastructure.app_paths import AppPaths, platform_app_paths
 from quest_renamer.infrastructure.build_recovery import (
     clear_build_recovery,
+    find_finished_backups,
     read_build_recovery,
+    restore_interrupted_moves,
+    restore_moved_files,
 )
 from quest_renamer.infrastructure.desktop_open import open_local_path
 from quest_renamer.infrastructure.local_bundles import (
@@ -49,6 +54,7 @@ from quest_renamer.infrastructure.managed_outputs import (
     ManagedOutput,
     ManagedOutputError,
     inspect_managed_output,
+    verify_build_inventory,
 )
 from quest_renamer.infrastructure.older_firmware_patch import PATCH_ID
 from quest_renamer.infrastructure.settings_store import JsonSettingsStore
@@ -69,6 +75,7 @@ from quest_renamer.services.contracts import (
     SigningManager,
 )
 from quest_renamer.services.preflight import default_output_folder
+from quest_renamer.services.update_identity import UpdateIdentity, check_update_identity
 
 
 @dataclass(frozen=True, slots=True)
@@ -91,12 +98,9 @@ class BuildOutcome:
 class InstallOutcome:
     bundle: BundleDraft
     result: BundleInstallResult | None = None
-    error: str = ""
-    cancelled: bool = False
-    failed_obbs: tuple[Path, ...] = ()
-    failed_extra_files: tuple[Path, ...] = ()
-    apk_installed: bool = False
+    failure: InstallFailure | None = None
     conflict_package: str = ""
+    downgrade_versions: tuple[str, str] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -144,10 +148,11 @@ class AppController(QObject):
     outputCleanupConfirmationRequested = Signal(str, str, str)
     outputConflictRequested = Signal(str, str)
     packageConflictRequested = Signal(str)
+    downgradeRequested = Signal(str, str, str)
     # Emitted when the Quest refused the APK because of a signing or version
     # conflict that only an uninstall can resolve.
     uninstallSuggested = Signal(str, str)
-    signingBackupReminderRequested = Signal()
+    jobFinished = Signal(str, str)
     signingBackupCompletedRequested = Signal(str)
     signingRestoreConfirmationRequested = Signal(str)
     replaceSourceConfirmationRequested = Signal()
@@ -197,6 +202,9 @@ class AppController(QObject):
         self._path_opener = path_opener or open_local_path
         self._support_tool_summary = support_tool_summary
         self._library_controller = library_controller
+        if library_controller is not None:
+            library_controller.changed.connect(self.readinessChanged.emit)
+            library_controller.changed.connect(self._resume_after_key_check)
         self._external_busy_provider: Callable[[], bool] = lambda: False
         self._settings = self._settings_store.load()
         self._bundle: BundleDraft | None = None
@@ -228,6 +236,10 @@ class AppController(QObject):
         self._build_started_at = 0.0
         self._build_log_step = ""
         self._build_result: BuildResult | None = None
+        # Reading the record for anything else clears it once its build has finished.
+        backups = find_finished_backups(self._paths.build_recovery_file)
+        # Put moved game files back before anything can offer to delete their folder.
+        restored, unrestored = restore_interrupted_moves(self._paths.build_recovery_file)
         recovery = read_build_recovery(self._paths.build_recovery_file)
         self._partial_output: Path | None = recovery.staging if recovery else None
         self._last_failure_report: Path | None = None
@@ -246,7 +258,10 @@ class AppController(QObject):
         self._retry_bundle: BundleDraft | None = None
         self._retry_full_bundle: BundleDraft | None = None
         self._uninstall_candidate: BundleDraft | None = None
+        self._library_error = ""
         self._retry_reinstall = False
+        # The previous app is already gone, so a full retry must keep saying so.
+        self._retry_app_removed = False
         self._built_request: BuildRequest | None = None
         self._preflight_failed = False
         self._signing_state_cache: object | None = None
@@ -254,6 +269,7 @@ class AppController(QObject):
         self._pending_library_profile_id = ""
         self._pending_library_package = ""
         self._matched_library_profile_id = ""
+        self._library_update = ("", "")
         self._direct_library_update_package = ""
         self._pending_restore: Path | None = None
         self._automatic_signing_backup = False
@@ -262,6 +278,26 @@ class AppController(QObject):
         self._signing_busy = False
         self._notice = "Choose a game folder to begin."
         self._notice_tone = "neutral"
+        startup = []
+        if unrestored:
+            startup.append(
+                "Some game files from an interrupted rename could not be moved back: "
+                + "; ".join(unrestored)
+            )
+        if restored:
+            startup.append(
+                "An interrupted rename was undone. The game files are back in "
+                + ", ".join(path.name for path in restored) + "."
+            )
+        if backups:
+            startup.append(
+                "The app closed before it could move the old files to Trash. They are in "
+                + ", ".join(str(path) for path in backups)
+                + ". You can delete them if you don't need them."
+            )
+        if startup:
+            self._notice = " ".join(startup)
+            self._notice_tone = "error" if unrestored else "warning"
         self._device = DeviceSnapshot(
             False,
             status="checking",
@@ -575,7 +611,7 @@ class AppController(QObject):
         if self._patch_only_build():
             return "Applying older-firmware patch"
         if self._settings.replace_source_after_build:
-            return "Building verified replacement"
+            return "Renaming in place"
         return "Building renamed copy"
 
     @Property(str, notify=readinessChanged)
@@ -588,12 +624,12 @@ class AppController(QObject):
             return "Update installed" if self._install_state == "complete" else "Install update"
         if self._patch_only_build():
             return (
-                "Apply patch and replace source"
+                "Patch in place"
                 if self._settings.replace_source_after_build
                 else "Apply firmware patch"
             )
         if self._settings.replace_source_after_build:
-            return "Build and replace source"
+            return "Rename in place"
         return "Build renamed copy"
 
     @Property(str, notify=partialOutputChanged)
@@ -606,12 +642,16 @@ class AppController(QObject):
 
     @Property(float, notify=progressChanged)
     def analysisProgress(self) -> float:
-        return 0.0 if self._source_scanning else self._analysis_progress
+        return self._analysis_progress
+
+    @Property(bool, notify=readinessChanged)
+    def scanningSource(self) -> bool:
+        return self._source_scanning
 
     @Property(str, notify=progressChanged)
     def analysisLabel(self) -> str:
         if self._source_scanning:
-            return "Looking for game files"
+            return self._analysis_message or "Looking for game files"
         if self._analysis_state == "running":
             return self._analysis_message or "Reading APK"
         if self._analysis_state == "ready":
@@ -626,11 +666,11 @@ class AppController(QObject):
 
     @Property(str, notify=bundleChanged)
     def folderName(self) -> str:
-        return self._bundle.root.name if self._bundle else ""
+        return self._bundle.source_path.name if self._bundle else ""
 
     @Property(str, notify=bundleChanged)
     def folderPath(self) -> str:
-        return str(self._bundle.root) if self._bundle else ""
+        return str(self._bundle.source_path) if self._bundle else ""
 
     @Property(str, notify=bundleChanged)
     def apkPath(self) -> str:
@@ -649,6 +689,9 @@ class AppController(QObject):
         if not self._bundle:
             return ""
         count = len(self._bundle.obbs)
+        extras = len(self._bundle.auxiliary_files or ())
+        if extras:
+            return f"{count} OBBs • {extras} extra file{'s' if extras != 1 else ''}"
         return "No OBB files" if not count else f"{count} OBB file{'s' if count != 1 else ''}"
 
     @Property(str, notify=bundleChanged)
@@ -708,6 +751,8 @@ class AppController(QObject):
         if self.isAnalyzing or self._analysis_state != "ready":
             return ""
         count = len(self._bundle.obbs)
+        if self._bundle.auxiliary_files:
+            return f"Update: 1 APK • {self.obbSummary}"
         if not count:
             return (
                 "Update: 1 APK, no OBB files found. "
@@ -717,7 +762,7 @@ class AppController(QObject):
             return f"Update: 1 APK and {count} OBB file(s) will be installed together."
         return (
             f"Update: 1 APK and {count} OBB file(s) will be renamed together. "
-            "Then use Install built game to update the Quest."
+            "Then use Install to Quest to update the Quest."
         )
 
     @Property(str, notify=outputChanged)
@@ -732,8 +777,8 @@ class AppController(QObject):
             return self._bundle.root
         if self._output_override is not None:
             return self._output_override
-        name = default_output_folder(self._bundle.root).name
-        parent = self._output_parent or self._bundle.root.parent
+        name = default_output_folder(self._bundle.output_base).name
+        parent = self._output_parent or self._bundle.source_path.parent
         return parent / name
 
     def _output_conflict(self) -> Path | None:
@@ -803,17 +848,36 @@ class AppController(QObject):
         if value == self._package_id:
             return
         self._package_id = value
+        self.readinessChanged.emit()
         if self._build_result is not None:
             # The finished folder belongs to the previous ID; a new ID means a new build.
             self._reset_build_presentation()
             self.readinessChanged.emit()
-        if self._matched_library_profile_id and self._library_controller is not None:
-            profile = self._library_controller.profile(self._matched_library_profile_id)
-            if profile is None or profile.target_package != value:
-                self._matched_library_profile_id = ""
-                self.bundleChanged.emit()
+        chosen, target = self._library_update
+        if chosen:
+            # Another ID makes this a normal rename. Going back resumes the update.
+            self._matched_library_profile_id = chosen if value == target else ""
+            self.bundleChanged.emit()
         self.packageIdChanged.emit()
         self._refresh_preflight()
+
+    @Property(str, notify=readinessChanged)
+    def copyMode(self) -> str:
+        library = self._library_controller
+        if not self._bundle or not library or not library.isConnected:
+            return ""
+        if library.isLoading:
+            return "Checking installed apps…"
+        if library.errorMessage:
+            return "Refresh Library to check this ID."
+        current = library.installed_app(self._package_id)
+        if not current:
+            return "New copy"
+        if not (
+            self._matched_library_profile_id or self._direct_library_update_package
+        ) and library.headset_has_key(self._package_id):
+            return "Already installed • Update it from Library"
+        return f"Update • {current.version_code or '?'} → {self._bundle.version_code or '?'}"
 
     @Property(str, notify=packageIdChanged)
     def displayNamePreview(self) -> str:
@@ -857,48 +921,28 @@ class AppController(QObject):
                 return "Choose an update APK or folder."
             if self._bundle.package_name != self._direct_library_update_package:
                 return "The selected update does not match the app chosen from the Quest."
-            installed = (
-                self._library_controller.installed_version(self._direct_library_update_package)
-                if self._library_controller is not None
-                else ""
-            )
-            if (
-                installed.isdigit()
-                and self._bundle.version_code.isdigit()
-                and int(self._bundle.version_code) < int(installed)
-            ):
-                return (
-                    f"Version {self._bundle.version_code} is older than the installed "
-                    f"version {installed}."
-                )
             return ""
         if self._library_controller is None or not self._matched_library_profile_id:
             return ""
-        profile = self._library_controller.profile(self._matched_library_profile_id)
-        if profile is None or profile.target_package != self._package_id:
-            return ""
-        installed_version = self._library_controller.installed_version(profile.target_package)
-        if not self._settings.sign_apks:
-            return "Enable APK signing to reuse this saved signing identity."
-        if (
-            self._bundle is not None
-            and installed_version.isdigit()
-            and self._bundle.version_code.isdigit()
-            and int(self._bundle.version_code) < int(installed_version)
-        ):
-            return (
-                f"Version {self._bundle.version_code} is older than the installed Quest "
-                f"version {installed_version}."
-            )
-        if not (profile.signing_keystore and profile.signing_metadata):
-            return "This saved identity has no signing key. Choose another app ID."
-        if (
-            profile.signing_keystore
-            and profile.signing_metadata
-            and not self._library_controller.key_ready(profile.id)
-        ):
-            return "The saved signing key is missing or changed. Restore it before updating."
+        identity = self._update_identity()
+        if identity.error:
+            return identity.error
+        if identity.profile is None:
+            return "Reconnect the headset and refresh Library to load the saved key."
         return ""
+
+    def _update_identity(self) -> UpdateIdentity:
+        """The saved key for an update started from Library. Other renames have none."""
+        if (
+            self._library_controller is None
+            or self._bundle is None
+            or not self._matched_library_profile_id
+        ):
+            return UpdateIdentity()
+        return check_update_identity(
+            self._library_controller, self._bundle, self._package_id,
+            signing=self._settings.sign_apks,
+        )
 
     def _patch_only_build(self) -> bool:
         return bool(
@@ -932,7 +976,7 @@ class AppController(QObject):
             "tools_missing": "ADB not available",
             "permission": "USB permission needed",
             "unauthorized": "Approve USB debugging",
-            "multiple": "Multiple devices found",
+            "multiple": "Choose a device",
             "offline": "Quest is offline",
             "error": "Device check failed",
             "disconnected": "Quest not connected",
@@ -962,6 +1006,9 @@ class AppController(QObject):
             return "error"
         return "neutral"
 
+    def notifications_enabled(self) -> bool:
+        return self._settings.desktop_notifications
+
     @Property(dict, notify=settingsChanged)
     def settings(self) -> dict[str, bool | str]:
         return {
@@ -970,9 +1017,8 @@ class AppController(QObject):
             "olderFirmwarePatch": self._settings.older_firmware_patch,
             "deleteSourceAfterInstall": self._settings.delete_source_after_install,
             "replaceSourceAfterBuild": self._settings.replace_source_after_build,
-            "automaticPreflight": self._settings.automatic_preflight,
+            "desktopNotifications": self._settings.desktop_notifications,
             "checkUpdates": self._settings.check_updates,
-            "keyBackupReminder": self._settings.key_backup_reminder,
             "keyBackupFolder": self._settings.key_backup_folder,
             "dismissedUpdate": self._settings.dismissed_update,
             "defaultTag": self._settings.default_tag,
@@ -1068,7 +1114,7 @@ class AppController(QObject):
     def openSourceFolder(self) -> None:
         if self._bundle is None:
             return
-        root = self._bundle.root
+        root = self._bundle.source_path
         self._open_local_path(root if root.is_dir() else root.parent, "source folder")
 
     @Slot()
@@ -1340,7 +1386,7 @@ class AppController(QObject):
         self.outputChanged.emit()
         self.readinessChanged.emit()
         self._refresh_preflight()
-        mode = "replace source" if enabled else "create a separate folder"
+        mode = "rename in place" if enabled else "create a separate folder"
         self._set_notice(f"Output mode set to {mode}.")
         self._record_activity(f"Output mode changed: {mode}.")
 
@@ -1579,7 +1625,7 @@ class AppController(QObject):
                 "warning",
             )
             return
-        self.chooseFolder(url)
+        self._choose_source(url)
 
     @Slot()
     def cancelLibraryUpdateSelection(self) -> None:
@@ -1592,7 +1638,7 @@ class AppController(QObject):
             return
         if self._settings.replace_source_after_build:
             self._set_notice(
-                "Turn off source replacement to choose a separate save location.",
+                "Turn off Rename in place to choose a separate save location.",
                 "warning",
             )
             return
@@ -1616,6 +1662,9 @@ class AppController(QObject):
 
     @Slot(QUrl)
     def chooseFolder(self, url: QUrl) -> None:
+        self._choose_source(url, library_update=False)
+
+    def _choose_source(self, url: QUrl, *, library_update: bool = True) -> None:
         if (
             self._analysis_state == "running"
             or self._build_state == "running"
@@ -1632,27 +1681,43 @@ class AppController(QObject):
         local_path = local_path_from_url(url)
         if local_path is None:
             return
+        if not library_update:
+            # An update whose file picker failed must not claim the next game.
+            self.cancelLibraryUpdateSelection()
         self._analysis_generation += 1
         self._preflight_generation += 1
         self._pending_preflight = None
         self._preflight_pending = False
         self._source_scanning = True
+        if self._analysis_token:
+            self._analysis_token.cancel()
+        self._analysis_token = CancellationToken()
+        self._analysis_progress = 0.0
+        self._analysis_message = ""
         self._set_notice("Looking for the APK and game files…")
         self.readinessChanged.emit()
         self.progressChanged.emit()
         threading.Thread(
             target=self._scan_source,
-            args=(self._analysis_generation, local_path),
+            args=(self._analysis_generation, local_path, self._analysis_token),
             daemon=True,
         ).start()
 
-    def _scan_source(self, generation: int, source: Path) -> None:
+    def _scan_source(self, generation: int, source: Path, token: CancellationToken) -> None:
         try:
             bundle = (
+                self._inspector.inspect_apk(
+                    source, token=token,
+                    progress=lambda value, message: self.analysisProgressReady.emit(
+                        generation, value, message
+                    ),
+                )
+                if source.suffix.lower() == ".zip" else
                 self._inspector.inspect_apk(source)
-                if source.is_file() and source.suffix.lower() == ".apk"
+                if source.is_file() and source.suffix.lower() in {".apk", ".zip"}
                 else self._inspector.inspect_folder(source)
             )
+            token.raise_if_cancelled()
             size = bundle.total_size
         except Exception as exc:
             self.sourceScanReady.emit(generation, None, 0, str(exc))
@@ -1684,15 +1749,16 @@ class AppController(QObject):
         self._retry_bundle = None
         self._retry_full_bundle = None
         self._last_failure_report = None
-        self._output_parent = bundle.root.parent
+        self._output_parent = bundle.source_path.parent
         self._remember_folder(
             "last_source_folder",
-            bundle.root.parent if bundle.root.parent != bundle.root else bundle.root,
+            bundle.source_path.parent,
         )
         self._output_override = None
         self._pending_output_conflict = None
         self._older_firmware_supported = False
         self._matched_library_profile_id = ""
+        self._library_update = ("", "")
         self._direct_library_update_package = ""
         self._package_id = self._suggested_package(bundle.package_name)
         self._app_label = ""
@@ -1758,6 +1824,9 @@ class AppController(QObject):
             )
             token.raise_if_cancelled()
             analyzed_bundle = self._inspector.apply_apk_identity(bundle, result.package_name)
+            analyzed_bundle = replace(
+                analyzed_bundle, auxiliary_files=analyzed_bundle.extra_files
+            )
             outcome = AnalysisOutcome(
                 result=result, bundle=analyzed_bundle, size=analyzed_bundle.total_size
             )
@@ -2194,10 +2263,17 @@ class AppController(QObject):
             self._pending_library_profile_id = ""
             self._pending_library_package = ""
             return False
-        requested = library.profile(self._pending_library_profile_id)
+        requested_id = self._pending_library_profile_id
+        requested = library.profile(requested_id)
         requested_package = self._pending_library_package
         self._pending_library_profile_id = ""
         self._pending_library_package = ""
+        if requested_id and requested is None:
+            self._package_id = ""
+            self._set_notice(
+                "Reconnect the headset and refresh Library to load the saved key.", "error"
+            )
+            return True
         if requested_package and requested is None:
             if original_package != requested_package:
                 self._matched_library_profile_id = ""
@@ -2234,7 +2310,9 @@ class AppController(QObject):
                 ),
             )
             return True
-        if requested is not None and requested.original_package != original_package:
+        if requested is None:
+            return False
+        if requested.original_package != original_package:
             self._matched_library_profile_id = ""
             self._direct_library_update_package = ""
             self._package_id = ""
@@ -2251,9 +2329,7 @@ class AppController(QObject):
                 ),
             )
             return True
-        profile = requested or library.unique_profile_for_source(original_package)
-        if profile is None:
-            return False
+        profile = requested
         current_signer = (
             self._bundle.signer_identity.id
             if self._bundle is not None and self._bundle.signer_identity is not None
@@ -2266,9 +2342,10 @@ class AppController(QObject):
         }:
             self._matched_library_profile_id = ""
             self._direct_library_update_package = ""
+            self._package_id = ""
             self._set_notice(
-                "The update package uses a different original signer, so the saved "
-                "identity was not used.",
+                "This update has a different original signer, so it can't update the installed "
+                "game. Enter a new app ID to install it as a separate copy.",
                 "error",
             )
             self._record_event(
@@ -2281,6 +2358,7 @@ class AppController(QObject):
             )
             return True
         self._matched_library_profile_id = profile.id
+        self._library_update = (profile.id, profile.target_package)
         self._direct_library_update_package = ""
         self._package_id = profile.target_package
         if profile.output_path and not self._settings.replace_source_after_build:
@@ -2311,29 +2389,19 @@ class AppController(QObject):
         output = self._output_folder()
         if self._bundle is None or output is None:
             return None
-        signing_keystore: Path | None = None
-        signing_metadata: Path | None = None
-        if self._library_controller is not None and self._matched_library_profile_id:
-            profile = self._library_controller.profile(self._matched_library_profile_id)
-            if profile is not None and profile.target_package == self._package_id:
-                signing_keystore = (
-                    Path(profile.signing_keystore) if profile.signing_keystore else None
-                )
-                signing_metadata = (
-                    Path(profile.signing_metadata) if profile.signing_metadata else None
-                )
+        identity = self._update_identity()
         return BuildRequest(
             source=self._bundle,
             package_name=self._package_id,
             output_root=output,
-            copy_obbs=self._settings.copy_obbs or bool(self._matched_library_profile_id),
+            copy_obbs=self._settings.copy_obbs or bool(identity.keystore),
             sign_apk=self._settings.sign_apks,
             patches=(PATCH_ID,)
             if self._settings.older_firmware_patch and self._older_firmware_available()
             else (),
             replace_source=self._settings.replace_source_after_build,
-            signing_keystore=signing_keystore,
-            signing_metadata=signing_metadata,
+            signing_keystore=identity.keystore,
+            signing_metadata=identity.metadata,
             app_label=self._app_label if self._settings.change_display_name else "",
             app_label_suffix=(
                 self._settings.label_suffix if self._settings.change_display_name else ""
@@ -2396,6 +2464,7 @@ class AppController(QObject):
         allow_existing: bool = False,
         keep_obb_names: tuple[str, ...] = (),
         uninstall_first: bool = False,
+        app_removed: bool = False,
     ) -> None:
         if self._install_state == "running":
             return
@@ -2461,7 +2530,8 @@ class AppController(QObject):
         else:
             self._set_notice(
                 f"Installing the APK and {len(bundle.obbs)} OBB file"
-                f"{'s' if len(bundle.obbs) != 1 else ''} on "
+                f"{'s' if len(bundle.obbs) != 1 else ''} and "
+                f"{len(bundle.auxiliary_files or ())} extra files on "
                 f"{self._device.model or 'Quest'}…"
             )
         self._record_event(
@@ -2489,6 +2559,7 @@ class AppController(QObject):
                 allow_existing,
                 keep_obb_names,
                 uninstall_first,
+                app_removed,
             ),
             daemon=True,
         ).start()
@@ -2503,6 +2574,7 @@ class AppController(QObject):
         allow_existing: bool,
         keep_obb_names: tuple[str, ...] = (),
         uninstall_first: bool = False,
+        app_removed: bool = False,
     ) -> None:
         assert self._bundle_installer is not None
         try:
@@ -2516,6 +2588,7 @@ class AppController(QObject):
             if uninstall_first:
                 # The source may have changed while the confirmation was open.
                 # Check every input before removing the existing app and saves.
+                verify_build_inventory(bundle)
                 for path in (bundle.apk, *bundle.obbs, *bundle.extra_files):
                     token.raise_if_cancelled()
                     if not path.is_file():
@@ -2524,8 +2597,10 @@ class AppController(QObject):
                         if not stream.read(1) and path == bundle.apk:
                             raise BundleInstallError("The replacement APK is empty.")
                 token.raise_if_cancelled()
+                self._bundle_installer.verify_replacement(bundle, serial, token)
                 progress(0.01, f"Uninstalling {bundle.package_name} from the Quest")
                 self._bundle_installer.uninstall_package(bundle.package_name, serial, log=log)
+                app_removed = True
                 token.raise_if_cancelled()
             if retry_only:
                 result = self._bundle_installer.retry_obbs(
@@ -2546,20 +2621,16 @@ class AppController(QObject):
                     allow_existing=allow_existing,
                 )
             outcome = InstallOutcome(bundle, result=result)
-        except OperationCancelled:
-            outcome = InstallOutcome(bundle, cancelled=True)
         except InstalledPackageConflict as exc:
-            outcome = InstallOutcome(bundle, conflict_package=exc.package_name)
-        except BundleInstallError as exc:
             outcome = InstallOutcome(
                 bundle,
-                error=str(exc),
-                failed_obbs=exc.failed_obbs,
-                failed_extra_files=exc.failed_extra_files,
-                apk_installed=bool(getattr(exc, "apk_installed", False)),
+                conflict_package=exc.package_name,
+                downgrade_versions=exc.downgrade_versions,
             )
         except Exception as exc:
-            outcome = InstallOutcome(bundle, error=str(exc))
+            outcome = InstallOutcome(bundle, failure=describe_install_failure(
+                bundle, exc, files_only=retry_only, app_removed=app_removed
+            ))
         self.installOutcomeReady.emit(generation, outcome)
 
     @Slot()
@@ -2571,13 +2642,36 @@ class AppController(QObject):
         if self._retry_reinstall or full is None:
             # The APK was never installed: rerun the whole install. Unchanged OBBs are
             # detected by hash and skipped, so only the failed files are transferred.
-            self._start_bundle_install(full or bundle, allow_existing=True)
+            self._start_bundle_install(
+                bundle, allow_existing=True, app_removed=self._retry_app_removed
+            )
             return
         self._start_bundle_install(
             bundle,
             retry_only=True,
             keep_obb_names=tuple(obb.name for obb in full.obbs),
         )
+
+    @Slot()
+    def _resume_after_key_check(self) -> None:
+        """Repeat a Library update's readiness check when the headset's keys change."""
+        library = self._library_controller
+        if (
+            library is None
+            or not self._matched_library_profile_id
+            or self._build_result
+            or self.isBusy
+            or self._library_identity_error() == self._library_error
+        ):
+            return
+        if library.isLoading and not self._library_error:
+            return  # A routine refresh. Only its outcome is worth reporting.
+        self._refresh_preflight(preserve_notice=self._showing_result())
+
+    def _showing_result(self) -> bool:
+        """Whether the notice belongs to a build or install, not to a readiness check."""
+        states = {"running", "complete", "failed"}
+        return self._build_state in states or self._install_state in states
 
     @Slot()
     def continuePackageInstall(self) -> None:
@@ -2630,78 +2724,28 @@ class AppController(QObject):
         if raw_outcome.conflict_package:
             self._install_state = "idle"
             self._install_progress = 0.0
-            self._pending_conflict_bundle = raw_outcome.bundle
+            versions = raw_outcome.downgrade_versions
+            self._pending_conflict_bundle = replace(
+                raw_outcome.bundle, confirmed_downgrade=versions
+            )
             self._set_notice(
                 f"{raw_outcome.conflict_package} is already installed on the Quest.",
                 "warning",
             )
             self._record_activity(f"Existing package detected: {raw_outcome.conflict_package}.")
-            self.packageConflictRequested.emit(raw_outcome.conflict_package)
-        elif raw_outcome.cancelled:
-            self._retry_bundle = None
-            self._retry_full_bundle = None
-            self._install_state = "idle"
-            self._install_progress = 0.0
-            self._set_notice(
-                "Install cancelled safely. Existing source files were kept.", "warning"
-            )
-            self._record_event(
-                "INSTALL",
-                "Install cancelled safely",
-                (("After", self._elapsed(self._install_started_at)),),
-            )
-        elif raw_outcome.error:
-            if raw_outcome.failed_obbs or raw_outcome.failed_extra_files:
-                previous = self._retry_full_bundle
-                if previous is None or (
-                    previous.root != raw_outcome.bundle.root
-                    or previous.apk != raw_outcome.bundle.apk
-                    or previous.package_name != raw_outcome.bundle.package_name
-                ):
-                    self._retry_full_bundle = raw_outcome.bundle
-                self._retry_reinstall = not raw_outcome.apk_installed
-                self._retry_bundle = (
-                    raw_outcome.bundle
-                    if self._retry_reinstall
-                    else replace(
-                        raw_outcome.bundle,
-                        obbs=raw_outcome.failed_obbs,
-                        auxiliary_files=(
-                            raw_outcome.failed_extra_files
-                            if raw_outcome.failed_extra_files
-                            else raw_outcome.bundle.extra_files
-                        ),
-                    )
-                )
+            if versions:
+                self.downgradeRequested.emit(raw_outcome.conflict_package, *versions)
             else:
-                self._retry_bundle = None
-                self._retry_full_bundle = None
-            if (
-                "INSTALL_FAILED_UPDATE_INCOMPATIBLE" in raw_outcome.error
-                or "INSTALL_FAILED_VERSION_DOWNGRADE" in raw_outcome.error
-            ):
-                self._uninstall_candidate = raw_outcome.bundle
-                self.uninstallSuggested.emit(raw_outcome.bundle.package_name, raw_outcome.error)
-            self._install_state = "failed"
-            self._install_progress = 0.0
-            self._last_failure_report = self._report_in(raw_outcome.bundle.root)
-            self._set_notice(f"Install failed: {raw_outcome.error}", "error")
-            self._record_event(
-                "INSTALL",
-                "Install failed",
-                (
-                    ("After", self._elapsed(self._install_started_at)),
-                    ("Reason", raw_outcome.error),
-                    ("Failed OBB files", str(len(raw_outcome.failed_obbs))),
-                    ("Pending extra files", str(len(raw_outcome.failed_extra_files))),
-                ),
-            )
+                self.packageConflictRequested.emit(raw_outcome.conflict_package)
+        elif raw_outcome.failure is not None:
+            self._apply_install_failure(raw_outcome.bundle, raw_outcome.failure)
         else:
             full_bundle = self._retry_full_bundle
             self._retry_bundle = None
             self._retry_full_bundle = None
             assert raw_outcome.result is not None
             self._install_state = "complete"
+            self.jobFinished.emit("Install verified", raw_outcome.bundle.package_name)
             self._install_progress = 1.0
             self._last_failure_report = None
             obb_count = len(raw_outcome.result.obbs)
@@ -2715,11 +2759,13 @@ class AppController(QObject):
                 item.action == "renamed on Quest" for item in raw_outcome.result.obbs
             )
             unchanged_obbs = sum(item.action == "unchanged" for item in raw_outcome.result.obbs)
+            link_warning = raw_outcome.bundle.skipped_links_warning
             self._set_notice(
                 f"Install verified: APK and {obb_count} OBB file"
                 f"{'s' if obb_count != 1 else ''} and "
-                f"{len(raw_outcome.bundle.extra_files)} extra files synchronized on the Quest.",
-                "success",
+                f"{len(raw_outcome.bundle.extra_files)} extra files synchronized on the Quest."
+                + (f" {link_warning}" if link_warning else ""),
+                "warning" if link_warning else "success",
             )
             self._record_event(
                 "INSTALL",
@@ -2755,9 +2801,8 @@ class AppController(QObject):
                         original_package=original_package,
                     )
                     if profile is not None:
-                        self._matched_library_profile_id = profile.id
                         self.bundleChanged.emit()
-                except OSError as exc:
+                except Exception as exc:
                     self._record_event(
                         "LIBRARY",
                         "Installed game profile could not be saved",
@@ -2767,6 +2812,56 @@ class AppController(QObject):
                 self._delete_source_after_verified_install(raw_outcome.bundle)
         self._sync_elapsed_timer()
         self.readinessChanged.emit()
+
+    def _apply_install_failure(self, bundle: BundleDraft, failure: InstallFailure) -> None:
+        self._install_progress = 0.0
+        self._retry_bundle = failure.retry
+        self._retry_reinstall = not failure.files_only
+        self._retry_app_removed = failure.app_removed
+        if failure.retry is None:
+            self._retry_full_bundle = None
+        else:
+            # A partial retry must still report on, and clean up after, the whole game.
+            previous = self._retry_full_bundle
+            if previous is None or (
+                previous.root != bundle.root
+                or previous.apk != bundle.apk
+                or previous.package_name != bundle.package_name
+            ):
+                self._retry_full_bundle = bundle
+        if failure.cancelled:
+            self._install_state = "idle"
+            self._set_notice(
+                "Install cancelled safely. Existing source files were kept.", "warning"
+            )
+            self._record_event(
+                "INSTALL",
+                "Install cancelled safely",
+                (("After", self._elapsed(self._install_started_at)),),
+            )
+            return
+        if failure.downgrade:
+            self._uninstall_candidate = bundle
+            self.uninstallSuggested.emit(bundle.package_name, failure.message)
+        self._install_state = "failed"
+        self._last_failure_report = self._report_in(bundle.root)
+        title = "Install incomplete" if failure.apk_installed else "Install failed"
+        self._set_notice(f"{title}: {failure.message}", "error")
+        self.jobFinished.emit(title, failure.message)
+        pending = failure.retry if failure.files_only else None
+        self._record_event(
+            "INSTALL",
+            "Install failed",
+            (
+                ("After", self._elapsed(self._install_started_at)),
+                ("Reason", failure.message),
+                ("Pending OBB files", str(len(pending.obbs) if pending else 0)),
+                (
+                    "Pending extra files",
+                    str(len(pending.auxiliary_files or ()) if pending else 0),
+                ),
+            ),
+        )
 
     @Slot(QUrl)
     def backupSigningKey(self, url: QUrl) -> None:
@@ -2985,9 +3080,12 @@ class AppController(QObject):
             return
         request = self._build_request()
         library_error = self._library_identity_error()
+        self._library_error = library_error
         if library_error:
             self._preflight = None
-            self._set_notice(library_error, "warning")
+            # The finished build is what matters now, not whether it could be repeated.
+            if self._build_result is None and not (preserve_notice and self._showing_result()):
+                self._set_notice(library_error, "warning")
             self.readinessChanged.emit()
             return
         if self._source_scanning or self._preflight_service is None or request is None:
@@ -3040,13 +3138,17 @@ class AppController(QObject):
         tone = (
             "success" if self._preflight.ready and not self._preflight.warnings else "warning"
         )
-        busy_or_done = self._build_state in {
-            "running",
-            "complete",
-            "failed",
-        } or self._install_state in {"running", "complete", "failed"}
+        busy_or_done = self._showing_result()
         if not self._preflight_preserve_notice and not busy_or_done:
             self._set_notice(self._preflight.summary, tone)
+        elif not busy_or_done:
+            # Keep the Library's message, but never hide that files will be left out.
+            for check in result.warnings:
+                if check.key == "linked_files" and check.detail not in self._notice:
+                    self._set_notice(
+                        f"{self._notice} {check.detail}",
+                        "error" if self._notice_tone == "error" else "warning",
+                    )
         self.readinessChanged.emit()
 
     @Slot(str)
@@ -3122,14 +3224,16 @@ class AppController(QObject):
         self._last_failure_report = None
         patch_only = self._patch_only_build()
         if patch_only and request.replace_source:
-            self._set_notice("Applying the patch and verifying it before replacing the source.")
+            self._set_notice(
+                "Building and verifying the patched APK before changing the folder."
+            )
         elif patch_only:
             self._set_notice(
                 "Applying the patch in a separate copy. The source stays untouched."
             )
         elif request.replace_source:
             self._set_notice(
-                "Building and verifying the replacement before changing the source."
+                "Building and verifying the new APK before changing the folder."
             )
         else:
             self._set_notice("Building a separate copy. The source stays untouched.")
@@ -3145,7 +3249,7 @@ class AppController(QObject):
                 ),
                 (
                     "Output mode",
-                    "Replace source" if request.replace_source else "Separate copy",
+                    "Rename in place" if request.replace_source else "Separate copy",
                 ),
                 ("Signing", "Enabled" if request.sign_apk else "Disabled"),
                 ("OBB files", str(len(request.source.obbs) if request.copy_obbs else 0)),
@@ -3247,6 +3351,8 @@ class AppController(QObject):
             self._build_progress = 0.0
             message = raw_outcome.error or "The build did not finish."
             tone = "warning" if "cancelled" in message.lower() else "error"
+            if tone == "error":
+                self.jobFinished.emit("Build failed", message)
             if raw_outcome.partial_output is not None:
                 self._last_failure_report = self._report_in(raw_outcome.partial_output)
             self._set_notice(message, tone)
@@ -3276,6 +3382,7 @@ class AppController(QObject):
         self._build_result = raw_outcome.result
         self._last_failure_report = None
         self._build_state = "complete"
+        self.jobFinished.emit("Build complete", raw_outcome.result.apk.name)
         self._build_progress = 1.0
         self._build_message = "Build complete"
         self._sync_elapsed_timer()
@@ -3291,15 +3398,19 @@ class AppController(QObject):
                     obbs=raw_outcome.result.obbs,
                     manifest=raw_outcome.result.manifest,
                     package_name=self._package_id,
+                    data_parent=None,
+                    auxiliary_files=None,
                 )
                 self.bundleChanged.emit()
                 self.outputChanged.emit()
             if raw_outcome.result.recovery_root is None:
-                self._set_notice("Source replaced with the signed, verified bundle.", "success")
+                self._set_notice(
+                    "Folder renamed in place. The new APK is signed and verified.", "success"
+                )
             else:
                 self._set_notice(
-                    "Source replaced. Trash was unavailable, so the original was kept "
-                    f"as {raw_outcome.result.recovery_root.name}.",
+                    "Folder renamed in place. Trash was unavailable, so the original "
+                    f"APK was kept as {raw_outcome.result.recovery_root.name}.",
                     "warning",
                 )
                 self._record_activity(
@@ -3331,13 +3442,12 @@ class AppController(QObject):
         )
         if self._library_controller is not None and completed_request is not None:
             try:
-                profile = self._library_controller.record_build(
+                self._library_controller.record_build(
                     completed_request.source,
                     completed_request.package_name,
                     raw_outcome.result,
                     completed_request.patches,
                 )
-                self._matched_library_profile_id = profile.id
                 self.bundleChanged.emit()
             except OSError as exc:
                 self._record_event(
@@ -3372,8 +3482,18 @@ class AppController(QObject):
             self._record_activity(
                 f"Automatic signing-key backup folder is unavailable: {folder}"
             )
-        if self._settings.key_backup_reminder:
-            self.signingBackupReminderRequested.emit()
+
+    @Property(str, notify=partialOutputChanged)
+    def partialBackupFolder(self) -> str:
+        recovery = read_build_recovery(self._paths.build_recovery_file)
+        if recovery and recovery.staging == self._partial_output and recovery.backup:
+            return str(recovery.backup)
+        return ""
+
+    def _next_partial(self) -> None:
+        recovery = read_build_recovery(self._paths.build_recovery_file)
+        self._partial_output = recovery.staging if recovery else None
+        self.partialOutputChanged.emit()
 
     @Slot()
     def discardPartialBuild(self) -> None:
@@ -3390,6 +3510,8 @@ class AppController(QObject):
 
         def worker() -> None:
             try:
+                # Never delete a folder that still holds the only copy of a game file.
+                restore_moved_files(self._paths.build_recovery_file, partial)
                 shutil.rmtree(partial)
                 self.partialDiscardReady.emit((partial, ""))
             except OSError as exc:
@@ -3408,20 +3530,32 @@ class AppController(QObject):
         clear_build_recovery(self._paths.build_recovery_file, partial)
         self._record_activity(f"Removed partial build: {partial}")
         if self._partial_output == partial:
-            self._partial_output = None
-            self.partialOutputChanged.emit()
+            self._next_partial()
         self._set_notice("Partial build removed.", "success")
+
+    def _return_moved_files(self, partial: Path) -> bool:
+        """Keep the recovery record, and say why, while files are still in ``partial``."""
+        try:
+            restore_moved_files(self._paths.build_recovery_file, partial)
+        except OSError as exc:
+            self._set_notice(
+                f"Some game files are still in {partial} and could not be moved back: {exc}",
+                "error",
+            )
+            return False
+        return True
 
     @Slot()
     def keepPartialBuild(self) -> None:
         if self._partial_output is not None:
+            if not self._return_moved_files(self._partial_output):
+                return
             self._record_activity(f"Kept partial build: {self._partial_output}")
             clear_build_recovery(
                 self._paths.build_recovery_file,
                 self._partial_output,
             )
-        self._partial_output = None
-        self.partialOutputChanged.emit()
+        self._next_partial()
 
     @Slot()
     def openPartialBuild(self) -> None:
@@ -3432,10 +3566,11 @@ class AppController(QObject):
             return
         if not self._open_local_path(partial, "partial build folder"):
             return
+        if not self._return_moved_files(partial):
+            return
         self._record_activity(f"Opened and kept partial build: {partial}")
         clear_build_recovery(self._paths.build_recovery_file, partial)
-        self._partial_output = None
-        self.partialOutputChanged.emit()
+        self._next_partial()
 
     @Slot()
     def startOver(self) -> None:
@@ -3477,6 +3612,7 @@ class AppController(QObject):
         self._pending_library_profile_id = ""
         self._pending_library_package = ""
         self._matched_library_profile_id = ""
+        self._library_update = ("", "")
         self._direct_library_update_package = ""
         self._pending_restore = None
         self._sync_elapsed_timer()

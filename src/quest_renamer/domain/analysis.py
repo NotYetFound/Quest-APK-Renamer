@@ -49,3 +49,4 @@ class ApkAnalysis:
     has_legacy_loader: bool = False
     signer_identity: SignerIdentity | None = None
     signer_lineage: str = ""
+    certificate_sha256: str = ""

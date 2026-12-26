@@ -22,6 +22,12 @@ from quest_renamer.infrastructure.apk_build_engine import (
     _build_workspace,
     activate_source_replacement,
 )
+from quest_renamer.infrastructure.local_bundles import LocalBundleInspector
+from quest_renamer.infrastructure.managed_outputs import (
+    ManagedOutputError,
+    inspect_managed_output,
+    verify_build_inventory,
+)
 from quest_renamer.infrastructure.older_firmware_patch import PATCH_ID
 from quest_renamer.infrastructure.process_runner import CommandFailed, CommandResult
 from quest_renamer.infrastructure.toolchain import Toolchain
@@ -358,6 +364,85 @@ class BuildEngineTests(unittest.TestCase):
             self.assertTrue(
                 any("Copying OBB 1 of 1 •" in message for _, message in progress_updates)
             )
+
+    def test_zip_build_survives_analysis_without_replacing_archive(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary).resolve()
+            archive = root / "Example.ZIP"
+            with zipfile.ZipFile(archive, "w") as z:
+                z.writestr("Game/game.apk", b"apk")
+                z.writestr("Game/obb/com.example.game/main.1.com.example.game.obb", b"obb")
+                z.writestr("Game/Android/data/com.example.game/asset.bin", b"data")
+            original = archive.read_bytes()
+            inspector = LocalBundleInspector()
+            source = inspector.apply_apk_identity(
+                inspector.inspect_apk(archive), "com.example.game"
+            )
+            self.assertEqual(source.source_path, archive)
+            self.assertEqual(source.output_base, root / "Example")
+            target = "com.dev.example.game"
+            result = self._engine(root).build(BuildRequest(source, target, root / "out"))
+            self.assertEqual(result.obbs[0].read_bytes(), b"obb")
+            data = result.output_root / "Android" / "data" / target / "asset.bin"
+            self.assertEqual(data.read_bytes(), b"data")
+            with self.assertRaisesRegex(BuildError, "ZIP archives"):
+                self._engine(root).build(
+                    BuildRequest(source, target, source.root, replace_source=True)
+                )
+            self.assertEqual(archive.read_bytes(), original)
+
+    def test_nested_obb_and_app_data_survive_rename_and_finished_folder_scan(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp).resolve()
+            game = root / "game"
+            package = "com.example.game"
+            target = "com.dev.example.game"
+            levels = game / "obb" / package / "levels"
+            levels.mkdir(parents=True)
+            (levels / f"patch.42.{package}.obb").write_bytes(b"level")
+            data = game / "data" / package / "files"
+            data.mkdir(parents=True)
+            (data / "asset.dat").write_bytes(b"asset")
+            (game / "game.apk").write_bytes(b"apk")
+            inspector = LocalBundleInspector()
+            source = inspector.apply_apk_identity(inspector.inspect_folder(game), package)
+            result = self._engine(root).build(BuildRequest(source, target, root / "out"))
+            output = result.output_root
+            nested = output / target / "levels" / f"patch.42.{target}.obb"
+            saved = output / "Android" / "data" / target / "files" / "asset.dat"
+            self.assertEqual(nested.read_bytes(), b"level")
+            self.assertEqual(saved.read_bytes(), b"asset")
+            finished = inspector.inspect_folder(output)
+            self.assertEqual(set(finished.extra_files), {nested, saved})
+            verify_build_inventory(finished)
+            inspect_managed_output(output, installed=finished)
+            saved.write_bytes(b"x")
+            with self.assertRaisesRegex(ManagedOutputError, "asset.dat"):
+                verify_build_inventory(finished)
+            saved.unlink()
+            with self.assertRaisesRegex(ManagedOutputError, "asset.dat"):
+                verify_build_inventory(inspector.inspect_folder(output))
+
+    def test_wrapped_bundle_build_uses_standard_output_and_preserves_originals(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp).resolve()
+            source = root / "game"
+            data = source / "Android" / "obb" / "com.example.game"
+            (data / "levels").mkdir(parents=True)
+            (source / "game.apk").write_bytes(b"apk")
+            obb = data / "main.42.com.example.game.obb"
+            obb.write_bytes(b"data")
+            extra = data / "levels" / "1.dat"
+            extra.write_bytes(b"level")
+            inspector = LocalBundleInspector()
+            bundle = inspector.apply_apk_identity(inspector.inspect_folder(source), data.name)
+            target = "com.dev.example.game"
+            result = self._engine(root).build(BuildRequest(bundle, target, root / "out"))
+            dest = result.output_root / target
+            self.assertEqual((dest / f"main.42.{target}.obb").read_bytes(), b"data")
+            self.assertEqual((dest / "levels" / "1.dat").read_bytes(), b"level")
+            self.assertEqual(obb.read_bytes(), b"data")
+            self.assertEqual(extra.read_bytes(), b"level")
 
     def test_non_obb_files_in_the_obb_folder_are_carried_to_the_renamed_folder(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:

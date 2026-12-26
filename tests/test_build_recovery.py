@@ -10,6 +10,26 @@ from quest_renamer.infrastructure.build_recovery import (
 
 
 class BuildRecoveryTests(unittest.TestCase):
+    def test_multiple_builds_and_parked_source_survive_restart(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            record = root / "recovery.json"
+            backup = root / "Source Backup"
+            first, second = root / ".one.staging-a", root / ".two.staging-b"
+            for path in (first, second):
+                path.mkdir()
+                write_build_recovery(record, staging=path, source=root, output=root / "out")
+            write_build_recovery(
+                record, staging=first, source=root, output=root / "out", backup=backup
+            )
+            backup.mkdir()
+            self.assertEqual(read_build_recovery(record).backup, backup)
+            clear_build_recovery(record, first)
+            self.assertEqual(read_build_recovery(record).staging, second)
+            clear_build_recovery(record, second)
+            self.assertIsNone(read_build_recovery(record))
+            self.assertTrue(backup.exists())
+
     def test_corrupt_record_does_not_prevent_startup(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             record = Path(temporary) / "recovery.json"

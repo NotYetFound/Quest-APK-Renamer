@@ -63,7 +63,9 @@ def parse_release_version(value: str, *, prefix: str = "") -> ReleaseVersion | N
         int(match.group("minor") or 0),
         int(match.group("patch") or 0),
     )
-    major, minor, patch = _LEGACY_RELEASE_VERSIONS.get(numeric, numeric)
+    if cleaned.lower() in {"1.8.0-beta.1", "1.9.0-beta.1"}:
+        numeric = _LEGACY_RELEASE_VERSIONS[numeric]
+    major, minor, patch = numeric
     return ReleaseVersion(
         major,
         minor,

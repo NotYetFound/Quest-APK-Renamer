@@ -12,7 +12,7 @@ without copying its single-file UI architecture.
   and the original `RENAMED-BUNDLE.txt` marker.
 - Automatic preflight, host/Quest space checks, safe cancellation, and partial-build handling.
 - Verified APK-and-OBB installation, existing-package confirmation, and failed-OBB retry.
-- Rollback-protected source replacement and verified post-install local cleanup.
+- Rollback-protected renaming in place and verified post-install local cleanup.
 - Signing-key backup/restore and optional older-firmware loader patch.
 - CN/O-only signer recognition, cert-embedded source lineage, cached lineage identities, and
   lineage-aware key backups.

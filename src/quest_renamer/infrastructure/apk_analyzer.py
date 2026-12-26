@@ -173,6 +173,7 @@ class ApktoolAnalyzer:
         sha256 = hash_apk(apk, token)
 
         signer_identity = None
+        certificate = ""
         signer_lineage = ""
         if self.toolchain.signer is not None:
             progress(0.25, "Reading signing certificate")
@@ -188,6 +189,8 @@ class ApktoolAnalyzer:
                 token=token,
             )
             signer_identity = signature.identity
+            if signature.verified and len(signature.certificates) == 1:
+                certificate = signature.certificates[0].sha256
             signer_lineage = signature.lineage
 
         try:
@@ -205,6 +208,8 @@ class ApktoolAnalyzer:
                         "d",
                         "-f",
                         "--only-manifest",
+                        "-p",
+                        Path(temporary) / "framework",
                         apk,
                         "-o",
                         decoded,
@@ -241,4 +246,5 @@ class ApktoolAnalyzer:
             has_legacy_loader=archive.has_legacy_loader,
             signer_identity=signer_identity,
             signer_lineage=signer_lineage,
+            certificate_sha256=certificate,
         )

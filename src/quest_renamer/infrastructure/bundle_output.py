@@ -42,6 +42,7 @@ def copy_file(
             if progress:
                 progress(copied, total)
     shutil.copystat(source, destination)
+    destination.chmod(destination.stat().st_mode | 0o200)
     return digest.hexdigest() if digest is not None else ""
 
 
@@ -64,17 +65,12 @@ def obb_destinations(request: BuildRequest, output_root: Path) -> tuple[Path, ..
 
 
 def extra_package_files(request: BuildRequest) -> tuple[tuple[Path, Path], ...]:
-    """Non-OBB files inside the source's OBB folder, paired with their relative output path.
-
-    Games sometimes ship loose data beside their OBBs in ``<package>/``. They belong
-    in the renamed ``<new package>/`` folder, so they are carried over unchanged.
-    """
+    """Use the compact package folder for OBBs and Android/data for app data."""
     if not is_valid_package_id(request.package_name):
         raise ValueError("The output package ID is invalid.")
-    source_dir = request.source.root / request.source.package_name
     return tuple(
-        (path, Path(request.package_name) / path.relative_to(source_dir))
-        for path in request.source.extra_files
+        (path, Path("Android") / dest if dest.parts[0] == "data" else Path(*dest.parts[1:]))
+        for path, dest in request.source.extra_destinations(request.package_name)
     )
 
 
@@ -107,7 +103,7 @@ def write_release_manifest(
             request.source.game_name or request.package_name,
             release_name or output_root.name,
             request.package_name,
-            request.source.version_code or "1",
+            request.source.version_code,
             updated,
             str(round(total_size / 1_000_000)),
             "0",
@@ -176,7 +172,7 @@ def write_build_report(
         "created_utc": created.isoformat(),
         "application": {"name": "Quest APK Renamer", "version": __version__},
         "source": {
-            "folder": str(request.source.root),
+            "folder": str(request.source.source_path),
             "apk": request.source.apk.name,
             "apk_size": request.source.apk.stat().st_size,
             "game_name": request.source.game_name,
@@ -267,8 +263,8 @@ def write_build_report(
                 f"Source package: {request.source.package_name}",
                 f"New package:    {request.package_name}",
                 "Output mode:    "
-                + ("Replace source safely" if request.replace_source else "Separate copy"),
-                f"Source folder:  {request.source.root}",
+                + ("Rename in place" if request.replace_source else "Separate copy"),
+                f"Source:  {request.source.source_path}",
                 f"Output folder:  {request.output_root}",
                 "",
                 "APK",
@@ -301,7 +297,7 @@ def write_build_report(
                 ),
                 f"Compatibility patches:         {patches}",
                 f"OBB files renamed:              {len(obbs)}",
-                f"Other OBB-folder files copied:  {len(extra_files)}",
+                f"Additional game files copied:  {len(extra_files)}",
                 "In-game text:                   Left unchanged",
                 "",
                 "OBB FILES",

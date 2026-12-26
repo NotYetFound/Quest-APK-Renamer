@@ -4,6 +4,55 @@ All notable changes to Quest APK Renamer are recorded here.
 
 ## [Unreleased]
 
+## [1.6.0] - 2026-12-24
+
+### Added
+
+- Import single-game ZIPs with progress and cancellation. Bulk extracts one
+  archive at a time. Windows folder entries and macOS metadata are handled.
+- Drop sources anywhere in the window, override individual Bulk app IDs,
+  retry selected failures, and get optional desktop notifications.
+- Check temporary storage usage and clear leftover builds, inspections and ZIP imports.
+- Detect more game folder layouts, including Android/obb and Android/data.
+  Follow supported OBB links, ignore unrelated broken links and warn about
+  linked extra files that cannot be included.
+
+### Changed
+
+- Use Library to update a renamed game with its installed ID and signing key.
+  Dashboard and Bulk can start new renames without waiting for headset keys.
+  Manual IDs survive refreshes, and restoring an update's ID restores its key.
+- Confirm downgrades for direct and renamed Library updates with both version
+  codes visible. Never uninstall automatically to force a downgrade.
+- Rename "Replace source after build" to "Rename in place". Move eligible game
+  files instead of duplicating them, send the old APK and leftovers to Trash,
+  and roll back interrupted moves.
+- Leave game data out of APK decoding and rebuilding, avoid duplicate signature
+  checks, batch headset file checks and show transfer speed and time remaining.
+- Keep Install to Quest visible and highlight it when a finished build is ready
+  for a connected headset. Show whether the target ID is already installed.
+- Keep custom Bulk IDs while applying suffix changes to untouched rows.
+  Update the Bulk menu, ID editor and ZIP error messages.
+
+### Fixed
+
+- Verify the rebuilt ID and signing certificate before finishing the build.
+  Check the APK against its update key before transferring game files.
+- Save the key after APK verification, including on a second headset. Remove
+  the temporary build key only after checking the headset copy.
+- Keep new OBBs if a later check fails. Clean up obsolete, unchanged files
+  managed by QAPKR after verified updates without removing app data.
+- Wait for headset inventory when identifying updates, require confirmation
+  for unfamiliar Android devices and preserve build messages on connection.
+- Distinguish partial installs from cancellations. If a confirmed reinstall
+  removed the old app, keep the warning and recovery option across retries.
+- Protect recovery folders from a second running instance, track multiple
+  interrupted builds and recognize older outputs with documented extra files.
+- Handle accented signing paths, compare preview versions correctly and
+  keep long Dashboard errors readable.
+
+And more...
+
 ## [1.5.6] - 2026-12-18
 
 ### Fixed

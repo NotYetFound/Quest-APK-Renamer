@@ -1,5 +1,5 @@
 #ifndef MyAppVersion
-  #define MyAppVersion "1.5.0"
+  #define MyAppVersion "1.6.0"
 #endif
 #define MyAppName "Quest APK Renamer"
 #define MyAppExeName "Quest APK Renamer.exe"

@@ -6,6 +6,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from quest_renamer.domain.models import BuildRequest, BundleDraft, DeviceSnapshot
+from quest_renamer.domain.preflight import PreflightResult
 from quest_renamer.infrastructure.older_firmware_patch import PATCH_ID
 from quest_renamer.services.preflight import AutomaticPreflight, default_output_folder
 
@@ -125,7 +126,13 @@ class PreflightTests(unittest.TestCase):
 
             self.assertTrue(result.ready)
             output_check = next(check for check in result.checks if check.key == "output")
-            self.assertIn("swapped safely", output_check.detail)
+            self.assertIn("renamed in place", output_check.detail)
+
+    def test_ready_message_matches_the_output_mode(self) -> None:
+        self.assertIn("will not be changed", PreflightResult((), 0, 0).summary)
+        in_place = PreflightResult((), 0, 0, in_place=True).summary
+        self.assertIn("renamed in place", in_place)
+        self.assertNotIn("not be changed", in_place)
 
     def test_replace_source_requires_obb_copying(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
@@ -150,7 +157,7 @@ class PreflightTests(unittest.TestCase):
             result = AutomaticPreflight(tools_ready=True).check(request)
 
             self.assertFalse(result.ready)
-            self.assertIn("requires copying the game's OBBs", result.summary)
+            self.assertIn("needs OBB copying", result.summary)
 
     def test_missing_tools_are_actionable(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:

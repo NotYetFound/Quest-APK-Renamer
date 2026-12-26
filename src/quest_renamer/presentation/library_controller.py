@@ -20,6 +20,7 @@ from quest_renamer.domain.library import (
     profile_id,
 )
 from quest_renamer.domain.models import BundleDraft, DeviceSnapshot, InstalledQuestApp
+from quest_renamer.domain.operations import CancellationToken
 from quest_renamer.infrastructure.app_icons import cache_apk_icon, display_name_key
 from quest_renamer.infrastructure.desktop_open import open_local_path
 from quest_renamer.infrastructure.library_archive import (
@@ -31,6 +32,7 @@ from quest_renamer.infrastructure.library_archive import (
 )
 from quest_renamer.infrastructure.library_store import GameLibraryStore
 from quest_renamer.infrastructure.quest_identity_store import QuestIdentityStore
+from quest_renamer.infrastructure.signing_identity import PendingKeys
 
 ClipboardWriter = Callable[[str], bool]
 
@@ -64,6 +66,7 @@ class LibraryController(QObject):
         signing_root: Path,
         installed_apps: Callable[[str], tuple[InstalledQuestApp, ...]] | None = None,
         device_identities: QuestIdentityStore | None = None,
+        pending_keys: PendingKeys | None = None,
         path_opener: Callable[[Path], bool] | None = None,
         clipboard_writer: ClipboardWriter | None = None,
         parent: QObject | None = None,
@@ -74,6 +77,7 @@ class LibraryController(QObject):
         self._icon_root = signing_root / "app-icons"
         self._installed_apps_reader = installed_apps
         self._device_identities = device_identities
+        self._pending_keys = pending_keys
         self._path_opener = path_opener or open_local_path
         self._clipboard_writer = clipboard_writer or _write_system_clipboard
         self._local_profiles = store.load()
@@ -90,6 +94,7 @@ class LibraryController(QObject):
         self._connected = False
         self._device_serial = ""
         self._device_model = ""
+        self._inventory_done = threading.Event()
         self._loaded_serial = ""
         self._loading = False
         self._error = ""
@@ -100,7 +105,6 @@ class LibraryController(QObject):
         self._pending_archive: Path | None = None
         self._scan_generation = 0
         self._profiles_by_id: dict[str, GameProfile] = {}
-        self._profiles_by_source: dict[str, tuple[GameProfile, ...]] = {}
         self._profiles_by_target: dict[str, tuple[GameProfile, ...]] = {}
         self._display_profiles: dict[str, GameProfile] = {}
         self._apps_by_package: dict[str, InstalledQuestApp] = {}
@@ -276,16 +280,54 @@ class LibraryController(QObject):
     def identity_error(self, package_name: str) -> str:
         return self._identity_errors.get(package_name, "")
 
-    def profiles_for_source(self, original_package: str) -> tuple[GameProfile, ...]:
-        return self._profiles_by_source.get(original_package, ())
+    def headset_has_key(self, package_name: str) -> bool:
+        """Whether the connected headset holds this app's update key, readable or not."""
+        return package_name in self._identity_errors or any(
+            profile.target_package == package_name for profile in self._device_profiles
+        )
+
+    @property
+    def identity_wait(self) -> str:
+        """Why the connected headset's saved keys are not known yet, or ``""``."""
+        if self._loading:
+            return "Checking the headset's saved keys. Try again in a moment."
+        if self._connected and self._error:
+            return "The headset's saved keys could not be read. Refresh Library and try again."
+        return ""
 
     def profile_for_target(self, target_package: str) -> GameProfile | None:
         matches = self._profiles_by_target.get(target_package, ())
         return matches[0] if len(matches) == 1 else None
 
-    def unique_profile_for_source(self, original_package: str) -> GameProfile | None:
-        profiles = self.profiles_for_source(original_package)
-        return profiles[0] if len(profiles) == 1 else None
+    def profiles_for_target(self, target_package: str) -> tuple[GameProfile, ...]:
+        # The headset's own identity outranks a local build that reused its app ID.
+        matches = self._profiles_by_target.get(target_package, ())
+        verified = {profile.id for profile in self._device_profiles}
+        return tuple(item for item in matches if item.id in verified) or matches
+
+    def wait_for_inventory(self, serial: str, token: CancellationToken) -> None:
+        """Called only by install workers. The Qt thread publishes the inventory."""
+        for _ in range(300):
+            token.raise_if_cancelled()
+            if self._device_serial != serial or not self._loading:
+                return
+            self._inventory_done.wait(0.1)
+        raise ValueError("Headset keys are still loading. Refresh Library and retry.")
+
+    def install_profile(self, bundle: BundleDraft, serial: str) -> GameProfile | None:
+        if (not self._connected or serial != self._device_serial or self._loading
+                or serial != self._loaded_serial or self._error):
+            raise ValueError("Refresh Library and wait for the headset's keys to load.")
+        target = bundle.package_name
+        if self.identity_error(target):
+            raise ValueError("Restore the unreadable update key in Library before installing.")
+        for profile in self._device_profiles:
+            if profile.target_package == target:
+                return profile
+        pending = self._pending_profile_for_bundle(bundle, target)
+        if not pending and len(self._profiles_by_target.get(target, ())) > 1:
+            raise ValueError("Multiple update keys match this app. Restore its key in Library.")
+        return pending or self.profile_for_target(target)
 
     @Slot(str)
     def select(self, entry_id: str) -> None:
@@ -367,6 +409,7 @@ class LibraryController(QObject):
         self._scan_generation += 1
         generation = self._scan_generation
         serial = self._device_serial
+        self._inventory_done.clear()
         self._loading = True
         self._error = ""
         self.changed.emit()
@@ -435,6 +478,10 @@ class LibraryController(QObject):
             self._identity_errors = {
                 record.package_name: record.error for record in identities if record.error
             }
+            if self._pending_keys is not None:
+                self._pending_keys.sweep()
+            for profile in self._device_profiles:
+                self._discard_pending_key(profile)
             self._rebuild_profiles()
             self._refresh_app_cache()
             self._loaded_serial = serial
@@ -442,6 +489,7 @@ class LibraryController(QObject):
                 f"Library refreshed: {len(self._apps)} user-installed app"
                 f"{'s' if len(self._apps) != 1 else ''} found on {self.deviceLabel}."
             )
+        self._inventory_done.set()
         self._emit_rows(select_first=not error)
 
     @Slot()
@@ -780,7 +828,7 @@ class LibraryController(QObject):
         game_name = result.app_label or source.game_name or target_package
         values: dict[str, Any] = {
             "game_name": game_name,
-            "source_path": str(source.root),
+            "source_path": str(source.source_path),
             "output_path": str(result.output_root),
             "source_version": source.version_code,
             "source_signer_id": (
@@ -821,10 +869,12 @@ class LibraryController(QObject):
             # Never borrow the newly selected headset's identity or change its
             # inventory when a previous install finishes in the background.
             pending = self._pending_profile_for_bundle(bundle, result.package_name)
-            if pending is not None:
+            if pending is not None and not result.saved_identity:
                 self._store_identity_on_quest(pending, serial)
             return None
-        current = next(iter(self._profiles_by_target.get(result.package_name, ())), None)
+        current = self.profile(result.saved_identity) if result.saved_identity else None
+        if current is None:
+            current = self.profile_for_target(result.package_name)
         if current is None:
             current = self._pending_profile_for_bundle(bundle, result.package_name)
         original = original_package or (
@@ -838,8 +888,8 @@ class LibraryController(QObject):
         )
         values: dict[str, Any] = {
             "game_name": game_name,
-            "output_path": str(bundle.root),
-            "installed_version": bundle.version_code,
+            "output_path": "" if bundle.archive else str(bundle.root),
+            "installed_version": result.verified_version or bundle.version_code,
             "obbs": obbs,
             "last_device_serial": serial,
         }
@@ -869,11 +919,14 @@ class LibraryController(QObject):
             profile = current.updated(**values)
         if profile is not None:
             self._replace(profile)
-            self._store_identity_on_quest(profile, serial)
+            if result.saved_identity == profile.id:
+                self._apply_identity_operation("confirmed", (profile, serial), "")
+            elif not result.saved_identity:
+                self._store_identity_on_quest(profile, serial)
         if self._connected:
             replacement = InstalledQuestApp(
                 result.package_name,
-                bundle.version_code,
+                result.verified_version or bundle.version_code,
                 app_name=game_name,
                 icon_path=str(icon) if icon is not None else "",
             )
@@ -893,6 +946,8 @@ class LibraryController(QObject):
             self._refresh_app_cache()
             self._selected_package = result.package_name
             self._emit_rows()
+            if result.saved_identity and profile is None:
+                self.refresh()  # The installer saved a cached key. Load its details.
         return profile
 
     def _pending_profile_for_bundle(
@@ -987,6 +1042,52 @@ class LibraryController(QObject):
 
         threading.Thread(target=worker, daemon=True).start()
 
+    def _confirm_headset_key(self, profile: GameProfile, serial: str) -> None:
+        """Read a new key back from the headset, so its copy on this computer can go."""
+        identities = self._device_identities
+        if (
+            identities is None
+            or self._pending_keys is None
+            or not self._pending_keys.folder(profile.id).is_dir()
+        ):
+            return
+
+        def worker() -> None:
+            try:
+                records = identities.load(serial, {profile.target_package})
+            except Exception:
+                return  # Keep the key here. The next Library refresh checks again.
+            for record in records:
+                if record.profile is not None:
+                    self.identityOperationReady.emit("verified", (record.profile, serial), "")
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _forget_local(self, profile_id_value: str) -> None:
+        try:
+            self._local_profiles = self._store.forget(profile_id_value)
+        except OSError as exc:
+            # A full disk must not hide the headset's apps or block installs.
+            self._local_profiles = tuple(
+                item for item in self._local_profiles if item.id != profile_id_value
+            )
+            self.activityMessage.emit(f"The Library file could not be updated: {exc}")
+
+    def _discard_pending_key(self, saved: GameProfile) -> bool:
+        """Drop a new rename's key once ``saved``, read from the headset, matches it."""
+        if self._pending_keys is None or not self._pending_keys.discard(
+            saved.id, Path(saved.signing_keystore), Path(saved.signing_metadata)
+        ):
+            return False
+        self._forget_local(saved.id)
+        if session := self._session_profiles.get(saved.id):
+            self._session_profiles[saved.id] = session.updated(
+                signing_keystore=saved.signing_keystore,
+                signing_metadata=saved.signing_metadata,
+                signing_key_sha256=saved.signing_key_sha256,
+            )
+        return True
+
     @Slot(str, object, str)
     def _apply_identity_operation(
         self,
@@ -996,7 +1097,7 @@ class LibraryController(QObject):
     ) -> None:
         if operation == "save":
             self._identity_operations = max(0, self._identity_operations - 1)
-        else:
+        elif operation not in {"confirmed", "verified"}:
             self._archive_busy = False
         operation_serial = self._device_serial
         package_name = ""
@@ -1018,6 +1119,17 @@ class LibraryController(QObject):
             package_name = profile.target_package
         else:
             return
+        if operation == "verified":
+            if profile is not None and self._discard_pending_key(profile):
+                if operation_serial == self._device_serial:
+                    current = self._session_profiles.get(profile.id, profile)
+                    self._device_profiles = tuple(
+                        current if item.id == profile.id else item
+                        for item in self._device_profiles
+                    )
+                self._rebuild_profiles()
+                self._emit_rows()
+            return
         if operation_serial != self._device_serial:
             self._action_text = (
                 "The identity operation finished on the previous headset. "
@@ -1031,7 +1143,7 @@ class LibraryController(QObject):
             self.changed.emit()
             self.activityMessage.emit(error)
             return
-        if operation == "save":
+        if operation in {"save", "confirmed"}:
             if profile is None:
                 return
             # Keep a session copy for installing the same renamed app on another
@@ -1041,12 +1153,13 @@ class LibraryController(QObject):
             )
             self._device_profiles = (*remaining, profile)
             self._identity_errors.pop(profile.target_package, None)
-            self._local_profiles = self._store.forget(profile.id)
+            self._forget_local(profile.id)
             self._rebuild_profiles()
             self._action_text = f"Update key saved on {self.deviceLabel}."
             self.activityMessage.emit(
                 f"QAPKR identity stored on {self.deviceLabel}: {profile.target_package}"
             )
+            self._confirm_headset_key(profile, operation_serial)
         elif operation == "delete":
             self._device_profiles = tuple(
                 item
@@ -1176,13 +1289,11 @@ class LibraryController(QObject):
         return cached
 
     def _refresh_profile_cache(self) -> None:
-        by_source: dict[str, list[GameProfile]] = {}
         by_target: dict[str, list[GameProfile]] = {}
         display_profiles: dict[str, GameProfile] = {}
         key_health: dict[str, bool] = {}
         icons: dict[str, str] = {}
         for profile in self._profiles:
-            by_source.setdefault(profile.original_package, []).append(profile)
             by_target.setdefault(profile.target_package, []).append(profile)
             key_health[profile.id] = profile.key_available
             for package in {profile.original_package, profile.target_package}:
@@ -1192,9 +1303,6 @@ class LibraryController(QObject):
             if profile.app_icon and Path(profile.app_icon).is_file():
                 icons[display_name_key(profile.game_name)] = profile.app_icon
         self._profiles_by_id = {profile.id: profile for profile in self._profiles}
-        self._profiles_by_source = {
-            package: tuple(profiles) for package, profiles in by_source.items()
-        }
         self._profiles_by_target = {
             package: tuple(profiles) for package, profiles in by_target.items()
         }

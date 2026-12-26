@@ -1,4 +1,4 @@
-"""Check that a source swap won't discard files outside the build plan."""
+"""Check that renaming in place won't discard files outside the build plan."""
 
 import os
 import stat
@@ -10,14 +10,16 @@ from quest_renamer.domain.models import BuildRequest
 def source_replacement_problem(request: BuildRequest) -> str:
     source = request.source
     root = source.root.resolve()
+    if source.archive:
+        return "Turn off Rename in place for ZIP archives."
     if source.selected_as_apk:
-        return "Select the complete game folder to replace it, not an individual APK."
+        return "To rename in place, select the whole game folder, not an individual APK."
     if root in {Path(root.anchor), Path.home().resolve()}:
-        return "This source folder is too broad to replace safely."
+        return "This source folder is too broad to rename in place."
     try:
         extras = source.extra_files
         if not request.copy_obbs and (source.obbs or extras):
-            return "Source replacement requires copying the game's OBBs and extra files."
+            return "Rename in place needs OBB copying turned on, so no game files are lost."
         files = {source.apk, *source.obbs, *extras}
         if source.manifest is not None:
             files.add(source.manifest)  # regenerated in the new bundle
@@ -27,13 +29,13 @@ def source_replacement_problem(request: BuildRequest) -> str:
         files = {path.parent.resolve() / path.name for path in files}
         if unexpected := unexpected_entry(root, files):
             return (
-                f"Source replacement would leave behind {unexpected}. "
+                f"Renaming in place would leave behind {unexpected}. "
                 "Build a separate copy instead."
             )
         if not os.access(root.parent, os.W_OK):
             return "The source folder's parent cannot be written to."
     except (OSError, ValueError) as exc:
-        return f"The source folder could not be checked for safe replacement: {exc}"
+        return f"The source folder could not be checked before renaming: {exc}"
     return ""
 
 

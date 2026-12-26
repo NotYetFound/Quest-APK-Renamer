@@ -44,7 +44,7 @@ ApplicationWindow {
                                              : tutorialStage === 2 ? presetTourRow
                                              : tutorialStage === 3 ? deleteTourRow
                                              : tutorialStage === 5 && deviceMenu.visible ? deviceMenu.contentItem
-                                             : tutorialStage === 6 ? installFolderButton : null
+                                             : null
 
     function startTutorial() {
         showPage(0)
@@ -76,9 +76,118 @@ ApplicationWindow {
         onActivated: window.tutorialStep = 0
     }
 
-    readonly property bool dialogActive: quitDialog.visible || pickerFailureDialog.visible
+    DropArea {
+        id: windowDrop
+        anchors.fill: parent
+        z: 100
+        enabled: !window.dialogActive && !appController.isBusy && !bulkController.isBusy && !inspectorController.isBusy
+        onDropped: drop => {
+            if (drop.hasUrls) {
+                desktopActions.drop(drop.urls, window.pageIndex)
+                drop.acceptProposedAction()
+            }
+        }
+    }
+    Connections {
+        target: desktopActions
+        function onRouted(mode, urls) {
+            if (!windowDrop.enabled || !urls.length)
+                return
+            if (mode === "inspect") {
+                window.showPage(3)
+                inspectorController.inspectApk(urls[0])
+            } else if (mode === "source") {
+                window.showPage(0)
+                appController.chooseFolder(urls[0])
+            } else {
+                window.showPage(2)
+                if (mode === "parent")
+                    bulkController.scanParent(urls[0])
+                else
+                    bulkController.addDropped(urls)
+            }
+        }
+    }
+    Popup {
+        id: idEditor
+        property int row: -1
+
+        function edit(row, value) {
+            idEditor.row = row
+            idInput.text = value
+            idError.text = ""
+            open()
+        }
+
+        function save() {
+            idError.text = bulkController.editTarget(row, idInput.text)
+            if (!idError.text)
+                close()
+        }
+
+        parent: Overlay.overlay
+        anchors.centerIn: parent
+        width: Math.min(430, parent.width - 48)
+        modal: true
+        focus: true
+        padding: 20
+        closePolicy: Popup.CloseOnEscape
+        onOpened: { idInput.forceActiveFocus(); idInput.selectAll() }
+        background: Rectangle {
+            radius: 4
+            color: "#1f1f24"
+            border.width: 1
+            border.color: "#43434d"
+        }
+        contentItem: ColumnLayout {
+            spacing: 10
+            Text { text: "Edit app ID"; color: "#f0f0f0"; font.pixelSize: 17; font.weight: Font.DemiBold }
+            TextField {
+                id: idInput
+                Layout.fillWidth: true
+                Layout.preferredHeight: 38
+                Accessible.name: "App ID"
+                color: window.textPrimary
+                font.pixelSize: 12
+                selectByMouse: true
+                leftPadding: 11
+                rightPadding: 11
+                onAccepted: idEditor.save()
+                background: Rectangle {
+                    radius: 3
+                    color: "#131316"
+                    border.width: 1
+                    border.color: idInput.activeFocus ? window.accent : "#3e3e48"
+                }
+            }
+            Text {
+                Layout.fillWidth: true
+                text: "Leave blank to use the queue suffix."
+                color: "#aaaaaa"
+                font.pixelSize: 12
+                wrapMode: Text.Wrap
+            }
+            Text {
+                id: idError
+                Layout.fillWidth: true
+                visible: text.length > 0
+                color: "#ed837a"
+                font.pixelSize: 12
+                wrapMode: Text.Wrap
+            }
+            RowLayout {
+                Layout.fillWidth: true
+                spacing: 8
+                Item { Layout.fillWidth: true }
+                AppButton { text: "Cancel"; onClicked: idEditor.close() }
+                AppButton { text: "Save"; primary: true; onClicked: idEditor.save() }
+            }
+        }
+    }
+
+    readonly property bool dialogActive: idEditor.visible || quitDialog.visible || pickerFailureDialog.visible
         || libraryImportDialog.visible || libraryDeleteDialog.visible || partialBuildDialog.visible
-        || signingBackupReminderDialog.visible || signingBackupCompletedDialog.visible
+        || signingBackupCompletedDialog.visible
         || outputConflictDialog.visible || signingRestoreConfirmationDialog.visible
         || packageConflictDialog.visible || uninstallDialog.visible || replaceSourceDialog.visible
         || oldOutputCleanupDialog.visible || bulkConfirmationDialog.visible
@@ -88,7 +197,7 @@ ApplicationWindow {
     DecisionDialog {
         id: sourceHelpDialog
         heading: "What can I open?"
-        bodyText: "Use a standalone Quest APK, or a game folder with exactly one APK at the top level. A folder without OBB files is fine.\n\nIf the game has OBB files, put them next to the APK or inside a subfolder named for the original app ID (for example, com.studio.game). Keep any extra game data inside that app ID folder.\n\nExtract ZIP or other archives first. Split APK sets and bundles such as .apks and .xapk aren’t supported. If your folder has multiple APKs, select the standalone APK directly."
+        bodyText: "Use a standalone Quest APK, or a game folder with exactly one APK at the top level. A folder without OBB files is fine.\n\nOBBs can sit next to the APK or in a folder named for the original app ID, such as com.studio.game. That folder can sit beside the APK, inside obb, or inside Android/obb. Keep separate app data in data/com.studio.game or Android/data/com.studio.game. Include only one copy of each folder.\n\nA ZIP can contain one APK and its game files. Turn off Rename in place for ZIPs. Split APK sets and bundles such as .apks and .xapk aren’t supported. If your folder has multiple APKs, select the standalone APK directly."
         primaryText: "Got it"
         secondaryText: ""
     }
@@ -126,7 +235,7 @@ ApplicationWindow {
         heading: "Thanks for using Quest APK Renamer!"
         messageRows: [
             { icon: "../assets/icon-github-star.svg", text: "If you like the app, give it a star on GitHub." },
-            { icon: "../assets/icon-github-issue.svg", text: "Found a bug or have an idea? Open an issue and let us know." }
+            { icon: "../assets/icon-github-issue.svg", text: "Found a bug or have an idea? Open an issue and let me know." }
         ]
         primaryText: "Star on GitHub"
         secondaryText: "Dismiss"
@@ -165,19 +274,19 @@ ApplicationWindow {
               ? (toolController.isBusy ? "Getting the tools ready…"
                  : toolController.allReady ? "You’re all set. Head back to the dashboard to pick up where you left off."
                  : "Click Repair tools to get what’s missing. When it’s done, head back to the dashboard.")
-              : step === 1 ? "Click Browse to choose a game folder. You can also drop a Quest APK or folder here, or paste its path and press Enter."
+              : step === 1 ? "Click Browse for a game folder or APK / ZIP for a single file. You can also drop it here or paste its path and press Enter."
               : step === 2 ? (appController.isAnalyzing ? "Reading the app ID from your APK…"
                              : !appController.tutorialSourceReady
                                ? "The app ID isn’t ready. Check the dashboard message or choose another source."
                                : "A different app ID lets this copy sit alongside the original on your Quest. Keep the suggestion, try a preset, or edit the ID yourself.")
-              : step === 3 ? "You can leave these as they are. Here’s what each one does:\n\nOlder firmware patch: Helps compatible APKs run on older Quest firmware.\n\nReplace source after build: Puts the verified build in place of your original folder. Leave it off to keep both.\n\nDelete installed folder after success: Cleans up the local built folder once the install on your Quest is verified."
+              : step === 3 ? "You can leave these as they are. Here’s what each one does:\n\nOlder firmware patch: Helps compatible APKs run on older Quest firmware.\n\nRename in place: Turns your original folder into the renamed copy, which is faster and uses less space. Leave it off to keep both.\n\nDelete installed folder after success: Cleans up the local built folder once the install on your Quest is verified."
               : step === 4 ? (appController.isBuilding ? "Building your copy. You can follow the progress here."
                            : appController.hasBuildResult ? "Your renamed copy is ready. Click Next to see how to install it on your Quest."
                            : "Click Build renamed copy when you’re ready. You don’t need to plug in your Quest yet.")
               : step === 5 ? (deviceMenu.visible
                              ? "This panel shows connected headsets and saved Wi-Fi connections. For USB, plug in your Quest and approve USB debugging in the headset. For Wi-Fi, use Enable over USB while it’s connected, or use Add address if you already know its ADB address."
                              : "Check here to see if your Quest is connected. Click the status to see USB and Wi-Fi options.")
-              : "If your Quest is connected, click Install built game to sideload this copy. Want to do it later? Click Finish."
+              : "If your Quest is connected, click Install to Quest to sideload this copy. Want to do it later? Click Finish."
         onExitTour: window.tutorialStep = 0
         onAdvance: {
             if (window.tutorialInSettings) {
@@ -228,7 +337,7 @@ ApplicationWindow {
     // Quitting mid-transfer would leave a half-copied folder or a half-installed
     // game; ask first while any worker is running.
     onClosing: close => {
-        if (appController.isBusy || bulkController.isBusy) {
+        if (appController.isBusy || bulkController.isBusy || libraryController.archiveBusy) {
             close.accepted = false
             quitDialog.open()
         }
@@ -314,7 +423,9 @@ ApplicationWindow {
                 bulkController.addApks(urls)
         }
         function onFileSelected(purpose, url) {
-            if (purpose === "libraryUpdate") {
+            if (purpose === "game")
+                appController.chooseFolder(url)
+            else if (purpose === "libraryUpdate") {
                 appController.chooseLibraryUpdate(url)
                 window.showPage(0)
             }
@@ -393,7 +504,10 @@ ApplicationWindow {
         id: partialBuildDialog
         property string partialPath: appController.partialOutputFolder
         heading: "Remove the partial build?"
-        bodyText: "The previous build stopped after creating temporary output. Your source folder is unchanged.\n\n" + partialPath
+        bodyText: "An interrupted build left temporary files here:\n" + partialPath
+                  + (appController.partialBackupFolder
+                     ? "\n\nThe original folder was moved here. Keep this backup:\n"
+                       + appController.partialBackupFolder : "")
         primaryText: "Remove partial files"
         secondaryText: "Keep them"
         tertiaryText: "Open folder"
@@ -404,18 +518,6 @@ ApplicationWindow {
         onDismissed: appController.keepPartialBuild()
     }
 
-    DecisionDialog {
-        id: signingBackupReminderDialog
-        heading: "Back up your signing key"
-        bodyText: "This key is required to update renamed apps later. Save one private backup folder now, or do it from Settings when convenient."
-        primaryText: "Choose backup location"
-        secondaryText: "Later"
-        onPrimaryChosen: fileDialogController.chooseFolder(
-            "signingBackup",
-            "Choose where to save the private signing-key backup",
-            appController.folderPath
-        )
-    }
 
     DecisionDialog {
         id: signingBackupCompletedDialog
@@ -457,9 +559,17 @@ ApplicationWindow {
     DecisionDialog {
         id: packageConflictDialog
         property string packageName: ""
-        heading: "This app is already installed"
-        bodyText: packageName + " is already on the Quest. Updating keeps its existing app data and synchronizes the APK and OBB files.\n\nTo install a separate copy, build it with a different app ID."
-        primaryText: "Update"
+        property string installedVersion: ""
+        property string selectedVersion: ""
+        destructive: installedVersion !== ""
+        heading: destructive ? "Install an older version?" : "This app is already installed"
+        bodyText: destructive
+            ? packageName + "\nInstalled version: " + installedVersion
+              + "\nSelected version: " + selectedVersion
+              + "\n\nOlder versions may not read your current saves. Back them up first."
+              + " Your Quest may refuse the downgrade. QAPKR won’t uninstall the app."
+            : packageName + " is already on the Quest. Updating keeps its existing app data and synchronizes the APK and OBB files.\n\nTo install a separate copy, build it with a different app ID."
+        primaryText: destructive ? "Try downgrade" : "Update"
         secondaryText: "Cancel"
         onPrimaryChosen: appController.continuePackageInstall()
         onSecondaryChosen: appController.cancelPackageInstall()
@@ -483,9 +593,9 @@ ApplicationWindow {
 
     DecisionDialog {
         id: replaceSourceDialog
-        heading: "Replace the source after building?"
-        bodyText: "The complete renamed bundle is built and verified in a separate folder first. It then takes the original folder path, and the unedited folder is moved to Trash."
-        primaryText: "Enable replacement"
+        heading: "Rename games in place?"
+        bodyText: "Your game folder becomes the renamed copy. The new APK is built and verified first, then the OBBs and other game files are moved instead of copied.\n\nOnly the original APK and leftover files go to Trash, so you won't have a complete copy of the original game."
+        primaryText: "Rename in place"
         secondaryText: "Cancel"
         destructive: true
         onPrimaryChosen: appController.confirmReplaceSource()
@@ -534,10 +644,7 @@ ApplicationWindow {
         }
         function onPartialOutputChanged() {
             if (appController.partialOutputFolder)
-                partialBuildDialog.open()
-        }
-        function onSigningBackupReminderRequested() {
-            signingBackupReminderDialog.open()
+                Qt.callLater(() => { if (appController.partialOutputFolder) partialBuildDialog.open() })
         }
         function onSigningBackupCompletedRequested(path) {
             signingBackupCompletedDialog.backupPath = path
@@ -552,6 +659,14 @@ ApplicationWindow {
             signingRestoreConfirmationDialog.open()
         }
         function onPackageConflictRequested(packageName) {
+            packageConflictDialog.installedVersion = ""
+            packageConflictDialog.selectedVersion = ""
+            packageConflictDialog.packageName = packageName
+            packageConflictDialog.open()
+        }
+        function onDowngradeRequested(packageName, installed, selected) {
+            packageConflictDialog.installedVersion = installed
+            packageConflictDialog.selectedVersion = selected
             packageConflictDialog.packageName = packageName
             packageConflictDialog.open()
         }
@@ -745,7 +860,7 @@ ApplicationWindow {
                         Rectangle { Layout.fillWidth: true; Layout.preferredHeight: 1; color: "#32323a"; visible: attachedColumn.visible }
                         ColumnLayout {
                             id: attachedColumn
-                            visible: appController.deviceChoices.length > 1
+                            visible: appController.deviceChoices.length > 0
                             Layout.fillWidth: true
                             Layout.margins: 8
                             spacing: 2
@@ -997,7 +1112,7 @@ ApplicationWindow {
             Item { Layout.fillWidth: true }
             Text {
                 text: "v" + appVersion
-                color: "#777777"
+                color: "#a0a0a6"
                 font.pixelSize: 11
                 Layout.leftMargin: 4
             }
@@ -1164,6 +1279,13 @@ ApplicationWindow {
                                     Layout.fillWidth: true
                                 }
                                 AppButton {
+                                    visible: appController.hasBundle
+                                    text: "Open"
+                                    quiet: true
+                                    tip: "Open the source folder in your file manager"
+                                    onClicked: appController.openSourceFolder()
+                                }
+                                AppButton {
                                     visible: appController.hasBundle && !appController.isBusy
                                     text: "Clear"
                                     quiet: true
@@ -1172,9 +1294,14 @@ ApplicationWindow {
                                 }
                                 AppButton {
                                     id: installBuiltButton
-                                    text: "Install built game"
-                                    enabled: appController.canInstallBuilt
-                                    tip: "Install the APK and OBB files produced by the last build"
+                                    text: "Install to Quest"
+                                    enabled: appController.canInstallBuilt && !appController.canRetryObbs
+                                    highlighted: enabled
+                                    tip: appController.canRetryObbs ? "Retry the pending files below"
+                                       : !appController.hasBuildResult ? "Build a renamed copy first"
+                                       : !libraryController.isConnected ? "Connect your Quest first"
+                                       : !enabled ? "Wait for the current operation to finish"
+                                       : "Install the renamed copy on the connected Quest"
                                     onClicked: {
                                         if (window.tutorialStage === 6)
                                             window.tutorialStep = 0
@@ -1197,20 +1324,11 @@ ApplicationWindow {
                             Panel {
                                 Layout.fillWidth: true
                                 Layout.preferredHeight: sourceColumn.implicitHeight + 32
-                                color: sourceDrop.containsDrag ? "#222227" : window.panel
-                                border.color: sourceDrop.containsDrag ? window.accent : window.line
+                                color: windowDrop.containsDrag ? "#222227" : window.panel
+                                border.color: windowDrop.containsDrag ? window.accent : window.line
                                 opacity: appController.isBusy ? 0.75 : 1
                                 Behavior on color { ColorAnimation { duration: 100 } }
 
-                                DropArea {
-                                    id: sourceDrop
-                                    anchors.fill: parent
-                                    enabled: !appController.isBusy
-                                    onDropped: function(drop) {
-                                        if (drop.urls.length > 0)
-                                            appController.chooseFolder(drop.urls[0])
-                                    }
-                                }
 
                                 ColumnLayout {
                                     id: sourceColumn
@@ -1231,7 +1349,8 @@ ApplicationWindow {
                                             Layout.preferredHeight: 38
                                             enabled: !appController.isBusy
                                             text: appController.folderPath
-                                            placeholderText: "Game folder or APK file"
+                                            placeholderText: "Game folder, APK or ZIP"
+                                            placeholderTextColor: "#99a5af"
                                             color: window.textPrimary
                                             font.pixelSize: 12
                                             selectByMouse: true
@@ -1249,11 +1368,12 @@ ApplicationWindow {
                                             }
                                         }
                                         AppButton {
-                                            visible: appController.hasBundle
-                                            text: "Open"
-                                            quiet: true
-                                            tip: "Open the source folder in your file manager"
-                                            onClicked: appController.openSourceFolder()
+                                            text: "APK / ZIP…"
+                                            enabled: !appController.isBusy
+                                            onClicked: fileDialogController.chooseApk(
+                                                "game", "Choose a Quest APK or ZIP",
+                                                appController.lastSourceFolder
+                                            )
                                         }
                                         AppButton {
                                             text: "Browse…"
@@ -1281,7 +1401,7 @@ ApplicationWindow {
                                                   ? appController.apkName + "  •  " + appController.obbSummary + "  •  " + appController.bundleSize
                                                     + (appController.versionSummary ? "  •  " + appController.versionSummary : "")
                                                     + (appController.libraryMatch ? "  •  " + appController.libraryMatch : "")
-                                                  : "Paste a path, browse, or drop one APK or game folder here."
+                                                  : "Paste a path or drop one APK, ZIP or game folder here."
                                             color: appController.hasBundle ? window.textSecondary : "#8a8a8a"
                                             font.pixelSize: 10
                                             elide: Text.ElideRight
@@ -1351,7 +1471,18 @@ ApplicationWindow {
                                         anchors.top: parent.top
                                         anchors.margins: 18
                                         spacing: 8
-                                        SectionLabel { text: "APP IDENTITY" }
+                                        RowLayout {
+                                            Layout.fillWidth: true
+                                            SectionLabel { text: "APP IDENTITY" }
+                                            Text {
+                                                Layout.fillWidth: true
+                                                horizontalAlignment: Text.AlignRight
+                                                text: appController.copyMode
+                                                color: "#abc9df"
+                                                font.pixelSize: 11
+                                                elide: Text.ElideRight
+                                            }
+                                        }
                                         RowLayout {
                                             Layout.fillWidth: true
                                             spacing: 6
@@ -1417,10 +1548,10 @@ ApplicationWindow {
                                             readonly property bool tagsEnabled: appController.hasBundle
                                                                                 && !appController.isBuilding
                                                                                 && !appController.isDirectLibraryUpdate
-                                            AppButton { text: ".mr"; enabled: parent.tagsEnabled; tip: "Append .mr to the original package ID"; onClicked: appController.applyTag("mr") }
-                                            AppButton { text: ".dev"; enabled: parent.tagsEnabled; tip: "Append .dev to the original package ID"; onClicked: appController.applyTag("dev") }
-                                            AppButton { text: ".test"; enabled: parent.tagsEnabled; tip: "Append .test to the original package ID"; onClicked: appController.applyTag("test") }
-                                            AppButton { text: ".qa"; enabled: parent.tagsEnabled; tip: "Append .qa to the original package ID"; onClicked: appController.applyTag("qa") }
+                                            AppButton { text: ".mr"; enabled: parent.tagsEnabled; tip: "Use com.mr.studio.game for com.studio.game"; onClicked: appController.applyTag("mr") }
+                                            AppButton { text: ".dev"; enabled: parent.tagsEnabled; tip: "Use com.dev.studio.game for com.studio.game"; onClicked: appController.applyTag("dev") }
+                                            AppButton { text: ".test"; enabled: parent.tagsEnabled; tip: "Use com.test.studio.game for com.studio.game"; onClicked: appController.applyTag("test") }
+                                            AppButton { text: ".qa"; enabled: parent.tagsEnabled; tip: "Use com.qa.studio.game for com.studio.game"; onClicked: appController.applyTag("qa") }
                                             Item { Layout.fillWidth: true }
                                         }
                                         RowLayout {
@@ -1467,11 +1598,10 @@ ApplicationWindow {
                                                                                 && !appController.packageError
                                                                                 && appController.settings.changeDisplayName
                                                                                 && (appController.appLabel !== "" || appController.settings.labelSuffix !== "")
-                                            text: appController.hasBundle
-                                                  ? (appController.packageError
-                                                     || (labelChange ? "Display name will change — experimental, may cause errors in some apps."
-                                                                     : "Java classes and in-game text stay unchanged."))
-                                                  : "A safe suggestion is generated automatically."
+                                            visible: text.length > 0
+                                            text: !appController.hasBundle ? "A safe suggestion is generated automatically."
+                                                  : appController.packageError
+                                                    || (labelChange ? "Display name will change — experimental, may cause errors in some apps." : "")
                                             color: appController.packageError && appController.hasBundle ? "#e88780"
                                                    : labelChange ? "#e3b74a" : "#808080"
                                             font.pixelSize: 10
@@ -1520,7 +1650,7 @@ ApplicationWindow {
                                             text: appController.isDirectLibraryUpdate
                                                   ? "Install selected files"
                                                   : appController.settings.replaceSourceAfterBuild
-                                                  ? "Source replacement path"
+                                                  ? "Folder renamed in place"
                                                   : "Save location"
                                             color: appController.hasBundle ? window.textPrimary : "#6f6f6f"
                                             font.pixelSize: 13
@@ -1626,8 +1756,8 @@ ApplicationWindow {
                                             Layout.fillWidth: true
                                             compact: true
                                             enabled: !appController.isBusy
-                                            title: "Replace source after build"
-                                            detail: "Verify first, then replace the selected folder"
+                                            title: "Rename in place"
+                                            detail: "Faster and uses less space. Changes the original folder"
                                             checked: appController.settings.replaceSourceAfterBuild
                                             onChanged: value => appController.requestReplaceSource(value)
                                         }
@@ -1638,7 +1768,7 @@ ApplicationWindow {
                                             enabled: !appController.isBusy
                                             title: "Delete installed folder after success"
                                             id: deleteTourRow
-                                            detail: "Only after the APK and every OBB are verified on Quest"
+                                            detail: "Only after the APK and all game files are verified on Quest"
                                             checked: appController.settings.deleteSourceAfterInstall
                                             onChanged: value => appController.setSetting("delete_source_after_install", value)
                                         }
@@ -1717,8 +1847,12 @@ ApplicationWindow {
                                                   : appController.isAnalyzing
                                                   ? appController.analysisLabel
                                                   : appController.notice
-                                            color: "#c7c7c7"
-                                            font.pixelSize: 11
+                                            color: "#dadada"
+                                            font.pixelSize: 12
+                                            HoverHandler { id: statusHover }
+                                            ToolTip.visible: truncated && statusHover.hovered
+                                            ToolTip.text: text
+                                            ToolTip.delay: 250
                                             font.weight: operationPanel.operationActive
                                                          ? Font.Medium : Font.Normal
                                             elide: Text.ElideRight
@@ -1780,7 +1914,13 @@ ApplicationWindow {
                                         onClicked: appController.recheckBuild()
                                     }
                                     AppButton {
+                                        visible: appController.scanningSource
+                                        text: "Cancel scan"
+                                        onClicked: appController.startOver()
+                                    }
+                                    AppButton {
                                         id: buildButton
+                                        visible: !appController.scanningSource
                                         text: appController.isInstalling ? "Cancel install"
                                               : appController.canRetryObbs ? appController.retryFilesLabel
                                               : appController.buildActionLabel
@@ -1850,7 +1990,7 @@ ApplicationWindow {
                                     Layout.fillWidth: true
                                     text: libraryController.actionText
                                           ? libraryController.actionText
-                                          : "Select an installed app, then choose its newer APK or complete game folder."
+                                          : "Select an installed app, then choose an APK, ZIP or complete game folder."
                                     color: libraryController.actionText ? "#aebdca" : window.textSecondary
                                     font.pixelSize: 10
                                     elide: Text.ElideRight
@@ -1884,6 +2024,7 @@ ApplicationWindow {
                             spacing: 8
                             TextField {
                                 objectName: "librarySearchField"
+                                placeholderTextColor: "#a7abb5"
                                 Layout.fillWidth: true
                                 placeholderText: "Search apps by name or package ID"
                                 text: libraryController.searchQuery
@@ -2133,7 +2274,7 @@ ApplicationWindow {
                                     Text {
                                         Layout.fillWidth: true
                                         text: libraryController.selected.identityError
-                                              || "Choose an APK or a complete game folder to update this app."
+                                              || "Choose an APK, ZIP or complete game folder to update this app."
                                         color: libraryController.selected.identityError ? "#e3b74a" : window.textSecondary
                                         font.pixelSize: 11
                                         wrapMode: Text.WordWrap
@@ -2195,7 +2336,7 @@ ApplicationWindow {
                                       Layout.fillWidth: true
                                       spacing: 8
                                       AppButton {
-                                        text: "Update APK…"
+                                        text: "Update from APK / ZIP…"
                                         enabled: libraryController.selectedId
                                                  && !appController.isBusy
                                                  && !libraryController.selected.identityError
@@ -2203,7 +2344,7 @@ ApplicationWindow {
                                             appController.prepareLibraryUpdate(libraryController.selectedId)
                                             fileDialogController.chooseApk(
                                                 "libraryUpdate",
-                                                "Choose the newer game APK",
+                                                "Choose an APK or ZIP",
                                                 libraryController.selected.sourcePath || ""
                                             )
                                         }
@@ -2218,7 +2359,7 @@ ApplicationWindow {
                                             appController.prepareLibraryUpdate(libraryController.selectedId)
                                             fileDialogController.chooseFolder(
                                                 "libraryUpdate",
-                                                "Choose the newer game folder",
+                                                "Choose a game folder",
                                                 libraryController.selected.sourcePath || ""
                                             )
                                         }
@@ -2244,13 +2385,13 @@ ApplicationWindow {
                             Layout.fillWidth: true
                             Item { Layout.fillWidth: true }
                             AppButton {
-                                text: "Add APKs…"
+                                text: "Add APKs / ZIPs…"
                                 primary: true
                                 enabled: !bulkController.isBusy && !appController.isBusy
-                                tip: "Add one or more APK files; each becomes a queue entry"
+                                tip: "Add one or more APKs or game ZIPs"
                                 onClicked: fileDialogController.chooseApks(
                                     "bulkApks",
-                                    "Add one or more Quest APKs",
+                                    "Add Quest APKs or ZIPs",
                                     appController.folderPath || appController.lastSourceFolder
                                 )
                             }
@@ -2280,19 +2421,10 @@ ApplicationWindow {
                             Layout.fillWidth: true
                             Layout.fillHeight: true
                             Layout.minimumHeight: 220
-                            color: bulkDrop.containsDrag ? "#202025" : window.panel
-                            border.color: bulkDrop.containsDrag ? window.accent : window.line
+                            color: windowDrop.containsDrag ? "#202025" : window.panel
+                            border.color: windowDrop.containsDrag ? window.accent : window.line
                             Behavior on color { ColorAnimation { duration: 100 } }
 
-                            DropArea {
-                                id: bulkDrop
-                                anchors.fill: parent
-                                enabled: !bulkController.isBusy && !appController.isBusy
-                                onDropped: drop => {
-                                    if (drop.hasUrls)
-                                        bulkController.addDropped(drop.urls)
-                                }
-                            }
 
                             ListView {
                                 pixelAligned: true
@@ -2352,7 +2484,7 @@ ApplicationWindow {
                                                 }
                                                 Text {
                                                     text: bulkRow.apkName + "  •  " + bulkRow.obbSummary
-                                                    color: "#777777"
+                                                    color: "#a0a0a6"
                                                     font.pixelSize: 10
                                                     Layout.fillWidth: true
                                                     elide: Text.ElideRight
@@ -2368,7 +2500,7 @@ ApplicationWindow {
                                             Text {
                                                 Layout.fillWidth: true
                                                 text: bulkRow.itemDetail
-                                                color: bulkRow.itemTone === "error" ? "#e88780" : "#777777"
+                                                color: bulkRow.itemTone === "error" ? "#e88780" : "#a0a0a6"
                                                 font.pixelSize: 10
                                                 elide: Text.ElideRight
                                                 ToolTip.visible: detailHover.containsMouse && truncated
@@ -2400,30 +2532,22 @@ ApplicationWindow {
                                             }
                                         }
                                         AppButton {
-                                            visible: bulkRow.itemBuilt
-                                            text: "Open"
-                                            quiet: true
-                                            tip: "Open this game's finished output folder"
-                                            onClicked: bulkController.openOutput(bulkRow.index)
-                                        }
-                                        AppButton {
-                                            visible: bulkRow.itemTone === "error" && !bulkController.isBusy
-                                            text: "Copy error"
-                                            quiet: true
-                                            tip: "Copy this entry's error message"
-                                            onClicked: bulkController.copyDetail(bulkRow.index)
-                                        }
-                                        AppButton {
-                                            visible: bulkRow.itemTone === "error" && !bulkController.isBusy
-                                            text: "Report a bug"
-                                            quiet: true
-                                            onClicked: appController.reportBug()
-                                        }
-                                        AppButton {
-                                            text: "Remove"
+                                            text: "More…"
                                             quiet: true
                                             enabled: !bulkController.isBusy
-                                            onClicked: bulkController.removeItem(bulkRow.index)
+                                            onClicked: itemMenu.open()
+                                            AppMenu {
+                                                id: itemMenu
+                                                AppMenuItem {
+                                                    text: "Edit app ID…"
+                                                    enabled: !bulkRow.itemBuilt && !bulkRow.itemInstalled
+                                                    onTriggered: idEditor.edit(bulkRow.index, bulkRow.targetPackage)
+                                                }
+                                                AppMenuItem { text: "Open output"; enabled: bulkRow.itemBuilt; onTriggered: bulkController.openOutput(bulkRow.index) }
+                                                AppMenuItem { text: "Copy error"; enabled: bulkRow.itemTone === "error"; onTriggered: bulkController.copyDetail(bulkRow.index) }
+                                                AppMenuItem { text: "Report a bug"; onTriggered: appController.reportBug() }
+                                                AppMenuItem { text: "Remove"; onTriggered: bulkController.removeItem(bulkRow.index) }
+                                            }
                                         }
                                     }
                                     ThinProgress {
@@ -2452,7 +2576,7 @@ ApplicationWindow {
                                 }
                                 Text {
                                     width: parent.width
-                                    text: "Drop several game folders here, select multiple APKs, or scan one parent folder."
+                                    text: "Drop several game folders here, select APKs or ZIPs, or scan one parent folder."
                                     color: window.textSecondary
                                     font.pixelSize: 12
                                     wrapMode: Text.WordWrap
@@ -2479,8 +2603,16 @@ ApplicationWindow {
                                     Layout.fillWidth: true
                                     spacing: 2
                                     Text { text: bulkController.overviewTitle; color: "#d8e6dd"; font.pixelSize: 12; font.weight: Font.DemiBold }
-                                    Text { text: bulkController.overviewText; color: "#91a398"; font.pixelSize: 10; Layout.fillWidth: true; elide: Text.ElideRight }
+                                    Text {
+                                        text: bulkController.overviewText.split("\n")[0]
+                                        color: "#adc2b6"
+                                        font.pixelSize: 11
+                                        Layout.fillWidth: true
+                                        elide: Text.ElideRight
+                                    }
                                 }
+                                AppButton { visible: bulkController.hasFailedBuilds; text: "Retry builds"; onClicked: bulkController.retryBuilds() }
+                                AppButton { visible: bulkController.hasFailedInstalls; text: "Retry installs"; onClicked: bulkController.retryInstalls() }
                                 AppButton { text: "Dismiss"; quiet: true; onClicked: bulkController.dismissOverview() }
                             }
                         }
@@ -2502,7 +2634,7 @@ ApplicationWindow {
                                     Layout.maximumWidth: 340
                                     Layout.fillHeight: true
                                     spacing: 5
-                                    Text { text: "PACKAGE ID SUFFIX"; color: "#777777"; font.pixelSize: 9; font.weight: Font.DemiBold; font.letterSpacing: 1 }
+                                    Text { text: "PACKAGE ID SUFFIX"; color: "#a0a0a6"; font.pixelSize: 9; font.weight: Font.DemiBold; font.letterSpacing: 1 }
                                     TextField {
                                         Layout.fillWidth: true
                                         Layout.preferredHeight: 34
@@ -2516,7 +2648,7 @@ ApplicationWindow {
                                     Text {
                                         Layout.fillWidth: true
                                         text: bulkController.suffixError || "Example: com.studio.game + a → com.studio.gamea"
-                                        color: bulkController.suffixError ? "#e88780" : "#777777"
+                                        color: bulkController.suffixError ? "#e88780" : "#a0a0a6"
                                         font.pixelSize: 9
                                         elide: Text.ElideRight
                                     }
@@ -2530,8 +2662,8 @@ ApplicationWindow {
                                         Layout.fillWidth: true
                                         compact: true
                                         enabled: !bulkController.isBusy
-                                        title: "Replace each source after its build"
-                                        detail: "Every replacement is staged, verified, and rollback-protected"
+                                        title: "Rename each game in place"
+                                        detail: "Faster and uses less space. Changes the original folders"
                                         checked: bulkController.replaceSources
                                         onChanged: value => bulkController.setReplaceSources(value)
                                     }
@@ -2555,10 +2687,13 @@ ApplicationWindow {
                                       + (bulkController.isBusy
                                          ? "  •  " + Math.round(bulkController.progress * 100) + "%"
                                          : "")
-                                color: "#838383"
-                                font.pixelSize: 10
+                                color: "#a8a8a8"
+                                font.pixelSize: 11
                                 Layout.fillWidth: true
                                 elide: Text.ElideRight
+                                HoverHandler { id: bulkStatusHover }
+                                ToolTip.visible: truncated && bulkStatusHover.hovered
+                                ToolTip.text: text
                             }
                             Item { Layout.fillWidth: true }
                             AppButton {
@@ -2616,8 +2751,8 @@ ApplicationWindow {
                         id: settingsScroll
                         objectName: "settingsScroll"
                         scrollToMouseFocus: false
-                        wheelStep: 240
-                        pixelScrollScale: 2.0
+                        wheelStep: Math.round(Math.min(420, height * 0.5))
+                        pixelScrollScale: 3.0
                         anchors.fill: parent
                         page: settingsColumn
 
@@ -2766,16 +2901,9 @@ ApplicationWindow {
                                     SettingRow {
                                         Layout.fillWidth: true
                                         title: "Sign completed APKs"
-                                        detail: "Create or reuse the selected app's update identity"
+                                        detail: "Use the rename's own key, or the saved key for a Library update"
                                         checked: appController.settings.signApks
                                         onChanged: value => appController.setSetting("sign_apks", value)
-                                    }
-                                    SettingRow {
-                                        Layout.fillWidth: true
-                                        title: "Automatic preflight"
-                                        detail: "Check tools, free space, files, and package conflicts"
-                                        checked: appController.settings.automaticPreflight
-                                        onChanged: value => appController.setSetting("automatic_preflight", value)
                                     }
                                     SettingRow {
                                         Layout.fillWidth: true
@@ -2993,12 +3121,33 @@ ApplicationWindow {
                                         }
                                     }
                                     SettingRow {
-                                        visible: false
                                         Layout.fillWidth: true
-                                        title: "Signing-key backup reminder"
-                                        detail: "Remind me until the persistent key is backed up"
-                                        checked: appController.settings.keyBackupReminder
-                                        onChanged: value => appController.setSetting("key_backup_reminder", value)
+                                        title: "Desktop notifications"
+                                        detail: "Let me know when a build, install or queue finishes while I’m away."
+                                        checked: appController.settings.desktopNotifications
+                                        onChanged: value => appController.setSetting("desktop_notifications", value)
+                                    }
+                                    RowLayout {
+                                        Layout.fillWidth: true
+                                        Layout.topMargin: 14
+                                        spacing: 8
+                                        Text {
+                                            Layout.fillWidth: true
+                                            wrapMode: Text.Wrap
+                                            font.pixelSize: 12
+                                            color: window.textSecondary
+                                            text: desktopActions.status
+                                        }
+                                        AppButton {
+                                            text: "Check size"
+                                            enabled: !desktopActions.running && !appController.isBusy && !bulkController.isBusy
+                                            onClicked: desktopActions.scan(false)
+                                        }
+                                        AppButton {
+                                            text: "Clear temporary files"
+                                            enabled: desktopActions.available && !desktopActions.running && !appController.isBusy && !bulkController.isBusy
+                                            onClicked: desktopActions.scan(true)
+                                        }
                                     }
                                 }
                             }
@@ -3044,7 +3193,7 @@ ApplicationWindow {
                                                 text: appController.settings.keyBackupFolder
                                                       || "Not set — ask after the first signed build"
                                                 color: appController.settings.keyBackupFolder
-                                                       ? window.textSecondary : "#777777"
+                                                       ? window.textSecondary : "#a0a0a6"
                                                 font.pixelSize: 10
                                                 elide: Text.ElideMiddle
                                             }

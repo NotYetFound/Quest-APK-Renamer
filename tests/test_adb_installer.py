@@ -3,10 +3,12 @@ import os
 import shlex
 import tempfile
 import unittest
+from dataclasses import replace
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from quest_renamer.domain.installation import BundleInstallError, InstalledPackageConflict
+from quest_renamer.domain.library import GameProfile
 from quest_renamer.domain.models import BundleDraft
 from quest_renamer.domain.operations import CancellationToken, OperationCancelled
 from quest_renamer.infrastructure.adb_installer import AdbApkInstaller
@@ -64,6 +66,7 @@ class MemoryQuestRunner:
         self.install_success = install_success
         self.install_failure_line = install_failure_line
         self.package_verify_success = package_verify_success
+        self.installed_version = "47"
         self.corrupt_obb_during_push = corrupt_obb_during_push
         self.corrupt_obb_after_install = corrupt_obb_after_install
         self.commands: list[tuple[str, ...]] = []
@@ -89,6 +92,9 @@ class MemoryQuestRunner:
                 else (self.install_failure_line or "Failure [INSTALL_FAILED]",)
             )
             return CommandResult(command, 0 if self.install_success else 1, output)
+        if "--show-versioncode" in command:
+            line = f"package:{command[-1]} versionCode:{self.installed_version}"
+            return CommandResult(command, 0, (line,))
         if "pm" in command and "path" in command:
             return (
                 CommandResult(command, 0, ("package:/data/app/example/base.apk",))
@@ -163,6 +169,96 @@ class ShellMemoryQuestRunner(MemoryQuestRunner):
 
 
 class AdbInstallerTests(unittest.TestCase):
+    def test_downgrade_requires_consent_and_rejection_restores_data(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            adb = root / "adb"
+            adb.touch()
+            apk = root / "game.apk"
+            apk.write_bytes(b"apk")
+            obb = root / "main.46.com.example.game.obb"
+            obb.write_bytes(b"older game data")
+            bundle = BundleDraft(
+                root, apk, (obb,), package_name="com.example.game", version_code="46"
+            )
+            existing = {f"/sdcard/Android/obb/com.example.game/{obb.name}": b"original"}
+            runner = MemoryQuestRunner(
+                existing.copy(), install_success=False,
+                install_failure_line="Failure [INSTALL_FAILED_VERSION_DOWNGRADE]",
+            )
+            installer = AdbApkInstaller(runner=runner)
+            with patch.dict("os.environ", {"QAR_ADB": str(adb)}):
+                with self.assertRaises(InstalledPackageConflict) as conflict:
+                    installer.install_bundle(bundle, "QUEST")
+                self.assertEqual(conflict.exception.downgrade_versions, ("47", "46"))
+                with self.assertRaises(InstalledPackageConflict):
+                    installer.install_bundle(bundle, "QUEST", allow_existing=True)
+                approved = replace(bundle, confirmed_downgrade=("47", "46"))
+                runner.installed_version = "48"
+                with self.assertRaises(InstalledPackageConflict):
+                    installer.install_bundle(approved, "QUEST", allow_existing=True)
+                self.assertFalse(any("push" in c or "install" in c for c in runner.commands))
+                runner.installed_version = "47"
+                with self.assertRaisesRegex(BundleInstallError, "rejected") as err:
+                    installer.install_bundle(approved, "QUEST", allow_existing=True)
+                self.assertFalse(err.exception.downgrade)
+            self.assertEqual(runner.remote, existing)
+            self.assertFalse(any("uninstall" in c for c in runner.commands))
+            self.assertTrue(any("install" in c and "-d" in c for c in runner.commands))
+
+    def test_confirmed_downgrade_verifies_the_selected_version(self) -> None:
+        class PermissiveQuest(MemoryQuestRunner):
+            def run(self, arguments: object, **kwargs: object) -> CommandResult:
+                result = super().run(arguments, **kwargs)
+                if "install" in self.commands[-1] and "-d" in self.commands[-1]:
+                    self.installed_version = "46"
+                return result
+
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            adb, apk = root / "adb", root / "game.apk"
+            adb.touch()
+            apk.write_bytes(b"apk")
+            bundle = BundleDraft(
+                root, apk, package_name="com.example.game", version_code="46",
+                confirmed_downgrade=("47", "46"),
+            )
+            runner = PermissiveQuest({})
+            with patch.dict("os.environ", {"QAR_ADB": str(adb)}):
+                result = AdbApkInstaller(runner=runner).install_bundle(
+                    bundle, "QUEST", allow_existing=True
+                )
+            self.assertEqual(result.verified_version, "46")
+            self.assertTrue(result.package_verified)
+            self.assertFalse(any("uninstall" in c for c in runner.commands))
+
+    def test_key_checkpoint_after_apk_before_late_obb_failure(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            adb, apk = root / "adb", root / "game.apk"
+            adb.touch()
+            apk.write_bytes(b"apk")
+            obb = root / "main.47.com.example.game.obb"
+            obb.write_bytes(b"new")
+            draft = BundleDraft(root, apk, (obb,), package_name="com.example.game")
+            profile = GameProfile.create(
+                game_name="Example", original_package="org.example.game",
+                target_package=draft.package_name,
+            )
+            guard = Mock()
+            guard.prepare.return_value = (draft, profile)
+            runner = MemoryQuestRunner({}, corrupt_obb_after_install=True)
+            installer = AdbApkInstaller(runner=runner, guard=guard)
+            with patch.dict("os.environ", {"QAR_ADB": str(adb)}):
+                with self.assertRaises(BundleInstallError):
+                    installer.install_bundle(draft, "QUEST", allow_existing=True)
+                guard.save.assert_called_once()
+                guard.save.reset_mock()
+                runner.package_verify_success = False
+                with self.assertRaises(BundleInstallError):
+                    installer.install_bundle(draft, "QUEST", allow_existing=True)
+                guard.save.assert_not_called()
+
     def test_punctuated_asset_verification_failure_retries_without_apk_install(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
@@ -181,7 +277,8 @@ class AdbInstallerTests(unittest.TestCase):
                 with self.assertRaises(BundleInstallError) as raised:
                     installer.install_bundle(bundle, "QUEST", allow_existing=True)
                 self.assertTrue(raised.exception.apk_installed)
-                self.assertEqual(runner.remote, {remote: b"old puzzle"})
+                self.assertIn(b"old puzzle", runner.remote.values())
+                self.assertNotEqual(runner.remote[remote], b"old puzzle")
                 runner.corrupt_obb_after_install = False
                 installer.retry_obbs(bundle, "QUEST")
             self.assertEqual(runner.remote, {remote: b"new puzzle"})
@@ -538,6 +635,31 @@ class AdbInstallerTests(unittest.TestCase):
             self.assertNotIn(stale, runner.remote)
             self.assertIn(unrelated, runner.remote)
 
+    def test_disconnected_rollback_reports_parked_backup(self) -> None:
+        class Disconnect(MemoryQuestRunner):
+            def run(self, arguments: object, **kwargs: object) -> CommandResult:
+                args = tuple(map(str, arguments))
+                if "mv" in args and ".qar-old-" in args[-2]:
+                    return CommandResult(args, 1, ("offline",))
+                return super().run(args, **kwargs)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            adb, apk, obb = root / "adb", root / "game.apk", root / "Puzzle.obb"
+            adb.touch()
+            apk.write_bytes(b"apk")
+            obb.write_bytes(b"new content")
+            remote = "/sdcard/Android/obb/com.example.game/Puzzle.obb"
+            runner = Disconnect({remote: b"old"}, install_success=False)
+            installer = AdbApkInstaller(runner=runner)
+            bundle = BundleDraft(root, apk, (obb,), package_name="com.example.game")
+            with (
+                patch.dict("os.environ", {"QAR_ADB": str(adb)}),
+                self.assertRaisesRegex(BundleInstallError, "recovery incomplete"),
+            ):
+                installer.install_bundle(bundle, "QUEST", allow_existing=True)
+            self.assertIn(b"old", runner.remote.values())
+
     def test_failed_apk_update_restores_the_previous_nonversioned_obb(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
@@ -565,7 +687,7 @@ class AdbInstallerTests(unittest.TestCase):
             self.assertFalse(any(".qar-new-" in path for path in runner.remote))
             self.assertFalse(any(".qar-old-" in path for path in runner.remote))
 
-    def test_failed_package_verification_after_apk_success_restores_previous_obb(self) -> None:
+    def test_failed_package_verification_after_apk_success_keeps_new_obb(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             adb = root / "adb"
@@ -588,9 +710,8 @@ class AdbInstallerTests(unittest.TestCase):
             ):
                 installer.install_bundle(bundle, "QUEST123", allow_existing=True)
 
-            self.assertEqual(runner.remote[remote_path], b"old-data")
+            self.assertEqual(runner.remote[remote_path], b"new-data")
             self.assertFalse(any(".qar-new-" in path for path in runner.remote))
-            self.assertFalse(any(".qar-old-" in path for path in runner.remote))
 
     def test_failed_obb_verification_can_be_retried_without_backup_collision(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
@@ -615,7 +736,8 @@ class AdbInstallerTests(unittest.TestCase):
             ):
                 installer.install_bundle(bundle, "QUEST123", allow_existing=True)
 
-            self.assertEqual(runner.remote[remote_path], b"old-data")
+            self.assertIn(b"old-data", runner.remote.values())
+            self.assertNotEqual(runner.remote[remote_path], b"old-data")
             runner.corrupt_obb_after_install = False
             with patch.dict("os.environ", {"QAR_ADB": str(adb)}):
                 installer.retry_obbs(bundle, "QUEST123")
@@ -702,6 +824,7 @@ class InstallSafetyTests(unittest.TestCase):
                 {
                     f"{remote_root}/patch.48.com.example.game.obb": obbs[1].read_bytes(),
                     f"{remote_root}/main.40.com.example.game.obb": b"obsolete",
+                    f"{remote_root}/main.40.com.example.game.obb.qar-old-abc-1": b"old",
                 }
             )
             installer = AdbApkInstaller(runner=runner)  # type: ignore[arg-type]
@@ -719,6 +842,7 @@ class InstallSafetyTests(unittest.TestCase):
             self.assertIn(f"{remote_root}/main.48.com.example.game.obb", runner.remote)
             self.assertIn(f"{remote_root}/patch.48.com.example.game.obb", runner.remote)
             self.assertNotIn(f"{remote_root}/main.40.com.example.game.obb", runner.remote)
+            self.assertFalse(any(".qar-old-" in path for path in runner.remote))
 
     def test_obb_retry_without_kept_set_never_prunes(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
@@ -843,6 +967,23 @@ class CancellingQuestRunner(MemoryQuestRunner):
 
 
 class InstallTransactionTests(unittest.TestCase):
+    def test_progress_never_rewinds_between_different_sized_obbs(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            apk, obbs = self._files(root, "first.obb", "second.obb")
+            obbs[0].write_bytes(b"a" * 1024)
+            bundle = BundleDraft(root, apk, obbs, package_name="com.example.game")
+            runner = MemoryQuestRunner({})
+            installer = AdbApkInstaller(runner=runner)  # type: ignore[arg-type]
+            updates: list[float] = []
+            with patch.dict("os.environ", {"QAR_ADB": str(root / "adb")}):
+                installer.install_bundle(
+                    bundle, "QUEST", allow_existing=True,
+                    progress=lambda value, _: updates.append(value),
+                )
+            self.assertEqual(updates, sorted(updates))
+            self.assertEqual(updates[-1], 1.0)
+
     def _files(self, root: Path, *names: str) -> tuple[Path, tuple[Path, ...]]:
         (root / "adb").touch()
         apk = root / "game.apk"
@@ -891,8 +1032,10 @@ class InstallTransactionTests(unittest.TestCase):
                 installer.install_bundle(bundle, "QUEST123", allow_existing=True, token=token)
 
             self.assertEqual(runner.remote, {remote_path: b"old"})
+            # An APK-first update would leave a new binary running with old assets.
+            self.assertFalse(any("install" in command for command in runner.commands))
 
-    def test_rollback_after_activation_reports_every_removed_obb_for_retry(self) -> None:
+    def test_late_failure_keeps_active_obbs_and_allows_retry(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             apk, obbs = self._files(
@@ -910,7 +1053,7 @@ class InstallTransactionTests(unittest.TestCase):
 
             self.assertTrue(caught.exception.apk_installed)
             self.assertEqual(set(caught.exception.failed_obbs), set(obbs))
-            self.assertFalse(any(path.endswith(".obb") for path in runner.remote))
+            self.assertEqual(sum(path.endswith(".obb") for path in runner.remote), len(obbs))
 
     def test_obb_parked_by_an_interrupted_install_is_restored_first(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:

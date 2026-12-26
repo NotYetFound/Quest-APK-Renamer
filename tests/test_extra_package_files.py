@@ -7,9 +7,13 @@ from unittest.mock import patch
 
 from test_adb_installer import MemoryQuestRunner
 
-from quest_renamer.domain.installation import BundleInstallError, BundleInstallResult
+from quest_renamer.domain.installation import (
+    BundleInstallError,
+    BundleInstallResult,
+    describe_install_failure,
+)
 from quest_renamer.domain.models import BuildRequest, BundleDraft, DeviceSnapshot
-from quest_renamer.domain.operations import CancellationToken, OperationCancelled
+from quest_renamer.domain.operations import CancellationToken
 from quest_renamer.infrastructure.adb_installer import AdbApkInstaller
 from quest_renamer.infrastructure.app_paths import AppPaths
 from quest_renamer.infrastructure.local_bundles import LocalBundleInspector
@@ -18,6 +22,100 @@ from quest_renamer.services.preflight import AutomaticPreflight
 
 
 class ExtraFilesTests(unittest.TestCase):
+    def test_same_relative_path_in_both_trees_and_app_data_retry(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp).resolve()
+            apk, adb = root / "game.apk", root / "adb"
+            apk.write_bytes(b"apk")
+            adb.touch()
+            package = "com.example.game"
+            for tree in ("obb", "data"):
+                files = root / "Android" / tree / package / "files"
+                files.mkdir(parents=True)
+                (files / "level.dat").write_bytes(tree.encode())
+            nested = root / "Android" / "obb" / package / "files" / "assets.obb"
+            nested.write_bytes(b"content")
+            (root / "install.txt").write_text("ignored")
+            inspector = LocalBundleInspector()
+            bundle = inspector.apply_apk_identity(inspector.inspect_folder(root), package)
+            self.assertEqual(bundle.total_size, 17)
+            conflict = f"/sdcard/Android/data/{package}/files/level.dat"
+            runner = MemoryQuestRunner({conflict: b"save"})
+            installer = AdbApkInstaller(runner=runner)  # type: ignore[arg-type]
+            with patch.dict("os.environ", {"QAR_ADB": str(adb)}):
+                with self.assertRaisesRegex(BundleInstallError, "protect saves") as error:
+                    installer.install_bundle(bundle, "QUEST", allow_existing=True)
+                self.assertTrue(error.exception.apk_installed)
+                self.assertEqual(runner.remote[conflict], b"save")
+                self.assertEqual(error.exception.failed_extra_files, (files / "level.dat",))
+                del runner.remote[conflict]
+                retry = replace(bundle, auxiliary_files=error.exception.failed_extra_files)
+                installer.retry_obbs(retry, "QUEST")
+                self.assertEqual(runner.remote, {
+                    conflict: b"data",
+                    f"/sdcard/Android/obb/{package}/files/level.dat": b"obb",
+                    f"/sdcard/Android/obb/{package}/files/assets.obb": b"content",
+                })
+                self.assertEqual(sum("install" in cmd for cmd in runner.commands), 1)
+
+    def test_ambiguous_app_data_and_unrelated_packages(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            bundle = BundleDraft(root, root / "game.apk", package_name="com.example.game")
+            other = root / "data" / "com.example.other"
+            other.mkdir(parents=True)
+            (other / "private.dat").touch()
+            self.assertEqual(bundle.extra_files, ())
+            for prefix in ("data", "Android/data"):
+                (root / prefix / bundle.package_name).mkdir(parents=True)
+            self.assertEqual(bundle.extra_files, ())
+            for prefix in ("data", "Android/data"):
+                (root / prefix / bundle.package_name / "asset.bin").touch()
+            with self.assertRaisesRegex(ValueError, "Keep just one"):
+                _ = bundle.extra_files
+
+    def test_wrong_installed_version_stops_before_app_data(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            apk, adb = root / "game.apk", root / "adb"
+            apk.write_bytes(b"apk")
+            adb.touch()
+            folder = root / "data" / "com.example.game"
+            folder.mkdir(parents=True)
+            (folder / "data.bin").touch()
+            bundle = BundleDraft(root, apk, package_name=folder.name, version_code="48")
+            runner = MemoryQuestRunner({})
+            installer = AdbApkInstaller(runner=runner)  # type: ignore[arg-type]
+            with (
+                patch.dict("os.environ", {"QAR_ADB": str(adb)}),
+                self.assertRaisesRegex(BundleInstallError, "Expected version 48"),
+            ):
+                installer.install_bundle(bundle, "QUEST", allow_existing=True)
+            self.assertFalse(runner.remote)
+
+    def test_wrapped_extra_only_data_keeps_device_paths_on_install_and_retry(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp).resolve()
+            apk, adb = root / "game.apk", root / "adb"
+            apk.write_bytes(b"apk")
+            adb.touch()
+            package = "com.mr.example.game"
+            data = root / "obb" / package
+            (data / "levels").mkdir(parents=True)
+            extra = data / "levels" / "1.dat"
+            extra.write_bytes(b"level")
+            inspector = LocalBundleInspector()
+            bundle = inspector.apply_apk_identity(inspector.inspect_apk(apk), package)
+            runner = MemoryQuestRunner({})
+            installer = AdbApkInstaller(runner=runner)  # type: ignore[arg-type]
+            expected = {f"/sdcard/Android/obb/{package}/levels/1.dat": b"level"}
+            with patch.dict("os.environ", {"QAR_ADB": str(adb)}):
+                installer.install_bundle(bundle, "QUEST", allow_existing=True)
+                self.assertEqual(runner.remote, expected)
+                runner.remote.clear()
+                installer.retry_obbs(replace(bundle, auxiliary_files=(extra,)), "QUEST")
+                self.assertEqual(runner.remote, expected)
+
     def test_hdog_only_game_data_is_installed_and_verified_without_obbs(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
@@ -192,9 +290,11 @@ class ExtraFilesTests(unittest.TestCase):
 
                 with (
                     patch.object(runner, "run", side_effect=cancel_upload),
-                    self.assertRaises(OperationCancelled),
+                    self.assertRaises(BundleInstallError) as interrupted,
                 ):
                     installer.retry_obbs(bundle, "QUEST", token=token)
+                self.assertTrue(interrupted.exception.apk_installed)
+                self.assertTrue(interrupted.exception.failed_extra_files)
                 self.assertEqual(remote[f"{base}/b.dat"], b"old")
                 self.assertFalse(any(".qar-new-" in path for path in remote))
 
@@ -220,9 +320,9 @@ class ExtraFilesTests(unittest.TestCase):
                     1,
                     InstallOutcome(
                         bundle,
-                        error="transfer failed",
-                        failed_extra_files=(extra,),
-                        apk_installed=True,
+                        failure=describe_install_failure(bundle, BundleInstallError(
+                            "transfer failed", failed_extra_files=(extra,), apk_installed=True,
+                        )),
                     ),
                 )
                 delete.assert_not_called()
