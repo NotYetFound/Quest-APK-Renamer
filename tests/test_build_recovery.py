@@ -23,9 +23,9 @@ class BuildRecoveryTests(unittest.TestCase):
                 record, staging=first, source=root, output=root / "out", backup=backup
             )
             backup.mkdir()
-            self.assertEqual(read_build_recovery(record).backup, backup)
+            self.assertEqual(read_build_recovery(record).backup, backup.resolve())
             clear_build_recovery(record, first)
-            self.assertEqual(read_build_recovery(record).staging, second)
+            self.assertEqual(read_build_recovery(record).staging, second.resolve())
             clear_build_recovery(record, second)
             self.assertIsNone(read_build_recovery(record))
             self.assertTrue(backup.exists())

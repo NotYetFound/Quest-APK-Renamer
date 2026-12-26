@@ -55,7 +55,11 @@ class BundleDraft:
     def check_obb_links(self) -> None:
         pinned = dict(self.obb_links)
         for path in self.obbs:
-            if path.resolve(strict=True) != pinned.get(path, path.absolute()):
+            # Normalize directory aliases without following a newly substituted file link.
+            expected = pinned.get(path)
+            if expected is None:
+                expected = path.parent.resolve(strict=True) / path.name
+            if path.resolve(strict=True) != expected:
                 raise ValueError(f"OBB link changed. Select the source again: {path.name}")
 
     @property

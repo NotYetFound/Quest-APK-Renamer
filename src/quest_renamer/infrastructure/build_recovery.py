@@ -56,7 +56,7 @@ def write_build_recovery(
         "staging": str(staging.resolve()),
         "source": str(source.resolve()),
         "output": str(output.resolve(strict=False)),
-        "backup": str(backup) if backup else "",
+        "backup": str(backup.parent.resolve() / backup.name) if backup else "",
         "moves": [[str(original), str(staged)] for original, staged in moves],
     }
     with temporary.open("w", encoding="utf-8") as handle:

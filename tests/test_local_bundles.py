@@ -90,6 +90,29 @@ class LocalBundleTests(unittest.TestCase):
                 self.assertIn(str(folder.relative_to(root)), str(error.exception))
                 self.assertTrue((folder / "level.dat").exists())
 
+    def test_obb_parent_alias_is_not_a_changed_file_link(self) -> None:
+        from quest_renamer.domain.models import BundleDraft
+
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp).resolve()
+            game = root / "game"
+            game.mkdir()
+            alias = root / "alias"
+            try:
+                alias.symlink_to(game, target_is_directory=True)
+            except OSError:
+                self.skipTest("Symlinks unavailable")
+            obb = alias / "main.1.com.example.game.obb"
+            obb.touch()
+            bundle = BundleDraft(alias, alias / "game.apk", (obb,))
+            bundle.check_obb_links()
+            other = root / "other.obb"
+            other.touch()
+            obb.unlink()
+            obb.symlink_to(other)
+            with self.assertRaisesRegex(ValueError, "OBB link changed"):
+                bundle.check_obb_links()
+
     def test_linked_obb_keeps_logical_name_and_rejects_retarget(self) -> None:
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp).resolve() / "game"
