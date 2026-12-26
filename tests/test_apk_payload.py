@@ -102,13 +102,18 @@ class ApkPayloadTests(unittest.TestCase):
         cases: dict[str, bytes] = {"not a zip": b"apk", "bad checksum": bytes(damaged)}
         for name, entry in (
             ("duplicate", "assets/config.json"), ("traversal", "assets/../x"),
-            ("absolute", "/assets/x"), ("backslash", "assets\\x"),
+            ("absolute", "/assets/x"), ("backslash", "assets/x"),
         ):
             self.apk.write_bytes(original)
             with warnings.catch_warnings(), zipfile.ZipFile(self.apk, "a") as archive:
                 warnings.simplefilter("ignore")
                 archive.writestr(entry, b"x")
             cases[name] = self.apk.read_bytes()
+            if name == "backslash":
+                # Windows zipfile normalizes separators on write. Patch both
+                # headers without changing their lengths or the payload CRC.
+                self.assertEqual(cases[name].count(b"assets/x"), 2)
+                cases[name] = cases[name].replace(b"assets/x", b"assets\\x")
         self.apk.write_bytes(original)
         with zipfile.ZipFile(self.apk, "a", zipfile.ZIP_BZIP2) as archive:
             archive.writestr("assets/bz", b"x")
