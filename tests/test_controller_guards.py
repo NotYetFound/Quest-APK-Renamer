@@ -553,6 +553,51 @@ class WirelessMemoryTests(unittest.TestCase):
             self.assertIn("hint", [entry["kind"] for entry in controller.deviceMenuEntries])
             self._settle(controller)
 
+    def test_typed_addresses_are_saved_the_way_adb_reports_them(self) -> None:
+        for typed in ("192.168.1.44", "adb connect 192.168.1.44:5555"):
+            with self.subTest(typed=typed), tempfile.TemporaryDirectory() as temporary:
+                root = Path(temporary)
+                store = JsonSettingsStore(root / "settings.json")
+                # Version 1.6.0 saved the typed text.
+                store.save(store.load().with_wireless_device(typed, "Living room"))
+                monitor = StaticMonitor()
+                controller = AppController(
+                    settings_store=store,
+                    device_service=monitor,
+                    paths=AppPaths(data=root / "data", cache=root / "cache"),
+                )
+                controller.connectWireless(typed)
+                deadline = time.monotonic() + 3
+                while controller.wirelessBusy and time.monotonic() < deadline:
+                    self.application.processEvents()
+                    time.sleep(0.005)
+                self._settle(controller)
+
+                saved = store.load()
+                self.assertEqual(
+                    [(item["address"], item["label"]) for item in saved.wireless_devices],
+                    [("192.168.1.44:5555", "Living room")],
+                )
+                self.assertEqual(saved.last_wireless_address, "192.168.1.44:5555")
+                self.assertEqual(monitor.preferred, "192.168.1.44:5555")
+
+    def test_a_chosen_headset_name_survives_device_checks(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            store = JsonSettingsStore(root / "settings.json")
+            store.save(store.load().with_wireless_device("192.168.1.44:5555"))
+            controller = AppController(
+                settings_store=store,
+                device_service=StaticMonitor(),
+                paths=AppPaths(data=root / "data", cache=root / "cache"),
+            )
+            headset = DeviceSnapshot(True, "connected", "192.168.1.44:5555", "Quest 3", 10**9)
+            controller._apply_device_snapshot(headset)
+            self.assertEqual(store.load().wireless_devices[0]["label"], "Quest 3")
+            controller.renameWirelessDevice("192.168.1.44:5555", "Living room")
+            controller._apply_device_snapshot(headset)
+            self.assertEqual(store.load().wireless_devices[0]["label"], "Living room")
+
     def test_saved_quests_keep_a_last_connection_stamp_and_can_be_cleared(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)

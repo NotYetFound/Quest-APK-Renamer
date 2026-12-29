@@ -30,6 +30,11 @@ from quest_renamer.infrastructure.app_icons import (
     decoded_app_label,
 )
 from quest_renamer.infrastructure.app_label import AppLabelError, apply_app_label
+from quest_renamer.infrastructure.app_paths import (
+    build_workspace_root,
+    workspace_identity,
+    workspace_record,
+)
 from quest_renamer.infrastructure.build_recovery import (
     Moves,
     clear_build_recovery,
@@ -75,8 +80,18 @@ def _build_workspace(cache_root: Path, log: LogCallback) -> Iterator[Path]:
     Windows scanners can briefly hold decoded files after the tools exit. Retry
     only our unique scratch directory, never the source or staged output.
     """
-    work = Path(tempfile.mkdtemp(prefix="quest-renamer-build-", dir=cache_root))
+    # mkdtemp's random name and private permissions also make a shared root safe.
+    root = build_workspace_root(cache_root)
     try:
+        work = Path(tempfile.mkdtemp(prefix="quest-renamer-build-", dir=root))
+    except OSError:
+        if root == cache_root:
+            raise
+        work = Path(tempfile.mkdtemp(prefix="quest-renamer-build-", dir=cache_root))
+    record = workspace_record(cache_root, work) if work.parent != cache_root else None
+    try:
+        if record is not None:
+            record.write_text(workspace_identity(work), encoding="ascii")
         yield work
     finally:
         for attempt in range(3):
@@ -94,6 +109,11 @@ def _build_workspace(cache_root: Path, log: LogCallback) -> Iterator[Path]:
                         f"This does not affect the build result. You can remove this "
                         f"cache folder after closing the app. Cleanup error: {exc}"
                     )
+        if record is not None and not work.exists():
+            try:
+                record.unlink(missing_ok=True)
+            except OSError as exc:
+                log(f"Could not remove workspace record: {exc}")
 
 
 def _format_bytes(value: int) -> str:
@@ -364,6 +384,10 @@ class StagedApkBuildEngine:
                 _undo_moves_on_failure(self.recovery_record, staging, log),
                 _build_workspace(self.cache_root, log) as work,
             ):
+                if work.parent != self.cache_root:
+                    # aapt2 reads the framework too, so keep it on the same plain path.
+                    framework = work / "apktool-framework"
+                    framework.mkdir()
                 decoded = work / "decoded"
                 unsigned = work / f"{request.package_name}-unsigned.apk"
                 signed = work / "signed"

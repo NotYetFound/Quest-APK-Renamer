@@ -30,6 +30,7 @@ from quest_renamer.domain.installation import (
 )
 from quest_renamer.domain.models import BuildRequest, BundleDraft, DeviceSnapshot
 from quest_renamer.domain.operations import CancellationToken, OperationCancelled
+from quest_renamer.domain.package_files import mac_metadata
 from quest_renamer.domain.package_ids import package_id_error
 from quest_renamer.infrastructure.desktop_open import open_local_path
 from quest_renamer.infrastructure.local_bundles import BundleSelectionError
@@ -88,6 +89,37 @@ class BulkOperationOutcome:
     failures: int
     cancelled: bool
     details: tuple[str, ...] = ()
+
+
+def _apks(paths: Iterable[Path]) -> list[Path]:
+    return [
+        path for path in paths
+        if path.suffix.lower() == ".apk" and not mac_metadata(path.name) and path.is_file()
+    ]
+
+
+def _has_apk(folder: Path) -> bool:
+    try:
+        return bool(_apks(folder.iterdir()))
+    except OSError:
+        return False
+
+
+def _whole_folder(source: BundleDraft) -> bool:
+    return not source.selected_as_apk and not source.archive
+
+
+def _without_copies(entries: list[BulkEntry]) -> tuple[list[BulkEntry], list[BulkEntry]]:
+    """Split off copies of a scanned folder's own game, such as a backup subfolder."""
+    own = [item for item in entries if item.source.selected_as_apk]
+    ids = {item.current_package for item in own}
+    others = [item for item in entries if not item.source.selected_as_apk]
+    copies = [item for item in others if item.current_package in ids]
+    if len(own) == 1 and len(copies) == len(others):
+        # Nothing else is in there, so this is one ordinary game folder.
+        whole = replace(own[0].source, selected_as_apk=False)
+        return [replace(own[0], source=whole, bundle=whole)], copies
+    return [item for item in entries if item not in copies], copies
 
 
 class BulkQueueModel(QAbstractListModel):
@@ -681,18 +713,23 @@ class BulkController(QObject):
         token = self._token or CancellationToken()
         candidates: list[Path] = []
         errors: list[str] = []
+        mixed = False
         if scan_parent:
             parent = roots[0]
             try:
                 children = list(parent.iterdir())
-                direct_apks = any(
-                    path.suffix.lower() == ".apk" and path.is_file() for path in children
-                )
+                direct_apks = _apks(children)
+                folders = [p for p in children if p.is_dir()]
+                if direct_apks:
+                    # A game folder, unless it also holds others, like Downloads can.
+                    folders = [p for p in folders if _has_apk(p)]
+                mixed = bool(direct_apks and folders)
                 candidates = (
                     [parent]
-                    if direct_apks
-                    else [p for p in sorted(children) if p.is_dir()
-                          or (p.is_file() and p.suffix.lower() == ".zip")]
+                    if direct_apks and not mixed
+                    else sorted([*direct_apks, *folders, *(
+                        p for p in children if p.is_file() and p.suffix.lower() == ".zip"
+                    )])
                 )
                 if not candidates:
                     errors.append(f"{parent.name}: no APKs or game folders found.")
@@ -770,6 +807,13 @@ class BulkController(QObject):
         if token.is_cancelled():
             self.entriesReady.emit((), ("Scan cancelled.",))
         else:
+            if mixed:
+                additions, copies = _without_copies(additions)
+                for item in copies:
+                    self.activityMessage.emit(
+                        f"Bulk scan: skipped {item.source.source_path}, a copy of "
+                        f"{item.current_package}."
+                    )
             self.entriesReady.emit(tuple(additions), tuple(errors))
 
     @Slot(object, object)
@@ -778,7 +822,10 @@ class BulkController(QObject):
         error_values = raw_errors if isinstance(raw_errors, (tuple, list)) else ()
         entries = tuple(item for item in entry_values if isinstance(item, BulkEntry))
         errors = tuple(str(item) for item in error_values)
-        existing = {item.source.root.resolve() for item in self._model.entries()}
+        existing = {
+            (item.source.root.resolve(), _whole_folder(item.source))
+            for item in self._model.entries()
+        }
         apks = {(i.source.archive or i.source.apk).resolve() for i in self._model.entries()}
         additions: list[BulkEntry] = []
         for entry in entries:
@@ -786,11 +833,16 @@ class BulkController(QObject):
             apk = (entry.source.archive or entry.source.apk).resolve()
             if apk in apks:
                 continue
-            if any(root in other.parents or other in root.parents for other in existing):
-                name = entry.source.source_path.name
+            whole = _whole_folder(entry.source)
+            # A loose APK doesn't claim the folder it is in, so games may sit beside it.
+            if any(
+                (whole and root in other.parents) or (other_whole and other in root.parents)
+                for other, other_whole in existing
+            ):
+                name = apk.name if entry.source.selected_as_apk else root.name
                 errors += (f"{name}: nested queue folders are not allowed.",)
                 continue
-            existing.add(root)
+            existing.add((root, whole))
             apks.add(apk)
             additions.append(entry)
         count = self._model.append_many(additions)
@@ -956,7 +1008,11 @@ class BulkController(QObject):
                     bundle=finished,
                     status="Built", failed_stage="",
                     detail=" • ".join(
-                        filter(None, ("Signed and verified", entry.link_warning))
+                        filter(None, (
+                            "Signed and verified" if request.sign_apk
+                            else "Verified, not signed",
+                            entry.link_warning,
+                        ))
                     ),
                     tone="warning" if entry.link_warning else "success",
                     progress=1.0,

@@ -115,6 +115,72 @@ class BulkControllerTests(unittest.TestCase):
                 trash.assert_not_called()
             self.assertIn("2 succeeded", controller.overviewText)
 
+    def test_loose_apk_and_game_folder_can_share_a_parent(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary).resolve()
+            downloads = root / "Downloads"
+            self._game(downloads, "com.example.loose")
+            self._game(downloads / "Other", "com.example.other")
+            (downloads / "Photos").mkdir()
+            loose, folder = downloads / "game.apk", downloads / "Other"
+            for paths, scan in (((loose, folder), False), ((folder, loose), False),
+                                ((downloads,), True)):
+                with self.subTest(paths=paths, scan=scan):
+                    controller = self._controller(root)
+                    controller._add_worker(paths, scan)
+                    self.assertEqual(
+                        {item.current_package for item in controller._model.entries()},
+                        {"com.example.loose", "com.example.other"},
+                    )
+                    self.assertEqual(controller.status, "Added 2 games to the queue.")
+            # A folder that is queued as a whole still can't contain another game.
+            for paths in ((downloads, folder), (downloads, folder / "game.apk"),
+                          (folder, downloads)):
+                with self.subTest(paths=paths):
+                    controller = self._controller(root)
+                    controller._add_worker(paths, False)
+                    self.assertEqual(controller.count, 1)
+                    self.assertIn("nested queue folders", controller.status)
+
+    def test_scan_skips_copies_of_the_folders_own_game(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary).resolve()
+            game = root / "Game"
+            self._game(game, "com.example.game")
+            self._game(game / "Backup", "com.example.game")
+            messages: list[str] = []
+            controller = self._controller(root)
+            controller.activityMessage.connect(messages.append)
+            controller._add_worker((game,), True)
+            (entry,) = controller._model.entries()
+            # Still a whole folder, so Rename in place and nesting checks work as usual.
+            self.assertEqual(entry.source.apk, game / "game.apk")
+            self.assertFalse(entry.source.selected_as_apk or entry.bundle.selected_as_apk)
+            self.assertIn("Backup", messages[0])
+            self.assertEqual(controller.status, "Added 1 game to the queue.")
+
+            # A different game beside the copy is still found.
+            self._game(game / "Other", "com.example.other")
+            controller = self._controller(root)
+            controller._add_worker((game,), True)
+            self.assertEqual(
+                [item.source.apk for item in controller._model.entries()],
+                [game / "Other" / "game.apk", game / "game.apk"],
+            )
+
+    def test_built_detail_says_when_signing_is_off(self) -> None:
+        for signing, expected in ((True, "Signed and verified"),
+                                  (False, "Verified, not signed")):
+            with self.subTest(signing=signing), tempfile.TemporaryDirectory() as temporary:
+                root = Path(temporary)
+                self._game(root / "Game", "com.example.game")
+                store = JsonSettingsStore(root / "settings.json")
+                store.save(store.load().with_value("sign_apks", signing))
+                controller = self._controller(root)
+                controller._add_worker((root / "Game",), False)
+                controller._build_worker(controller._model.entries(), CancellationToken())
+                self.assertEqual(controller._model.entries()[0].detail, expected)
+
     def test_switching_headsets_before_or_during_install_stops_queue(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)

@@ -15,7 +15,7 @@ from quest_renamer.domain.models import BundleDraft, DeviceSnapshot, InstalledQu
 from quest_renamer.domain.signers import SignerIdentity
 from quest_renamer.infrastructure.app_paths import AppPaths
 from quest_renamer.infrastructure.library_store import GameLibraryStore
-from quest_renamer.presentation.app_controller import AppController
+from quest_renamer.presentation.app_controller import AppController, InstallOutcome
 from quest_renamer.presentation.library_controller import LibraryController
 from quest_renamer.services.preflight import AutomaticPreflight
 
@@ -800,6 +800,66 @@ class LibraryTests(unittest.TestCase):
             self.assertTrue(refreshed.copy_obbs)  # type: ignore[union-attr]
             self.assertEqual(refreshed.source.obbs, (obb.resolve(),))  # type: ignore[union-attr]
             self.assertIn("1 OBB", controller.libraryUpdateSummary)
+
+    def test_installing_another_folder_never_borrows_the_chosen_update(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            source, other, signing = root / "update", root / "other", root / "signing"
+            for folder in (source, other, signing):
+                folder.mkdir()
+            (source / "game.apk").write_bytes(b"apk")
+            (other / "other.apk").write_bytes(b"other")
+            (other / "release.manifest").write_text(
+                "Game Name;Package Name;Version Code\nOther;com.other.game;9\n",
+                encoding="utf-8",
+            )
+            key, metadata = signing / "key.p12", signing / "key.json"
+            key.write_bytes(b"key")
+            metadata.write_text('{"alias":"q","password":"p"}', encoding="utf-8")
+            store = GameLibraryStore(root / "library.json")
+            store.save((GameProfile.create(
+                game_name="Example",
+                original_package="com.example.game",
+                target_package="com.qa.example.game",
+                signing_keystore=str(key),
+                signing_metadata=str(metadata),
+            ),))
+            library = LibraryController(
+                store,
+                signing_root=signing,
+                installed_apps=lambda _serial: (
+                    InstalledQuestApp("com.qa.example.game", "42"),
+                ),
+            )
+            headset = DeviceSnapshot(True, "connected", "QUEST123", "Meta Quest 3")
+            library.setDevice(headset)
+            self._wait_for_library(library)
+            controller = AppController(
+                analyzer=UpdateAnalyzer(),
+                preflight_service=AutomaticPreflight(tools_ready=True),
+                build_engine=object(),  # type: ignore[arg-type]
+                library_controller=library,
+                paths=AppPaths(root / "data", root / "cache"),
+            )
+            controller._device = headset
+            controller._install_serial = headset.serial
+            controller.prepareLibraryUpdate("com.qa.example.game")
+            controller.chooseLibraryUpdate(QUrl.fromLocalFile(str(source)))
+            self._wait_for_analysis(controller)
+            self.assertEqual(controller.packageId, "com.qa.example.game")
+
+            bundle = controller._inspector.inspect_folder(other)
+            result = BundleInstallResult(bundle.package_name, bundle.apk, (), True, "9")
+            controller._apply_install_outcome(
+                controller._install_generation, InstallOutcome(bundle, result=result)
+            )
+
+            self.assertIn("Install verified", controller.notice)
+            self.assertEqual(
+                [item.target_package for item in store.load()], ["com.qa.example.game"]
+            )
+            row = next(row for row in library.rows if row["id"] == "com.other.game")
+            self.assertFalse(row["managed"])
 
     def test_saved_key_vault_entry_cannot_start_a_direct_quest_update(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:

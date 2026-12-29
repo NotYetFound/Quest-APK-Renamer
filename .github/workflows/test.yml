@@ -36,7 +36,8 @@ jobs:
           python -m pip install "pip==26.2.1"
           python -m pip install -r packaging/requirements-build.txt -e .
       - name: Prepare pinned tools for the real APK test
-        if: runner.os == 'Linux' && matrix.python == '3.13'
+        if: runner.os != 'macOS' && matrix.python == '3.13'
+        shell: bash
         run: |
           python scripts/fetch_pinned_tools.py "$RUNNER_TEMP/fixture-tools"
           echo "QAPKR_TEST_RUNTIME=$RUNNER_TEMP/fixture-tools" >> "$GITHUB_ENV"

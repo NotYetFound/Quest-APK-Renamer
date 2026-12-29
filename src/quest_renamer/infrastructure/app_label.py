@@ -24,9 +24,26 @@ class AppLabelError(ValueError):
     """The display name could not be changed on this decoded APK."""
 
 
+_ESCAPE = re.compile(r"\\(u[0-9A-Fa-f]{4}|.)", re.DOTALL)
+
+
+def _escape_backslashes(text: str) -> str:
+    return text.replace("\\", "\\\\").replace("\n", "\\n").replace("\t", "\\t")
+
+
+def _unescape_backslashes(text: str) -> str:
+    def plain(match: re.Match[str]) -> str:
+        value = match.group(1)
+        if len(value) == 5:
+            return chr(int(value[1:], 16))
+        return {"n": "\n", "t": "\t"}.get(value, value)
+
+    return _ESCAPE.sub(plain, text)
+
+
 def escape_android_string(text: str) -> str:
     """Escape text for the body of an Android ``<string>`` resource."""
-    escaped = html.escape(text, quote=False)
+    escaped = html.escape(_escape_backslashes(text), quote=False)
     escaped = escaped.replace("'", "\\'").replace('"', '\\"')
     if escaped.startswith("@") or escaped.startswith("?"):
         escaped = "\\" + escaped
@@ -40,23 +57,23 @@ def unescape_android_string(body: str) -> str:
     """Undo ``escape_android_string`` for reporting the previous label."""
     cdata = _CDATA.fullmatch(body)
     if cdata is not None:
-        return cdata.group(1)
+        return _unescape_backslashes(cdata.group(1))
     text = body.strip()
     if len(text) >= 2 and text[0] == text[-1] == '"':
         text = text[1:-1]
-    text = text.replace("\\'", "'").replace('\\"', '"').replace("\\@", "@")
-    return html.unescape(text)
+    return html.unescape(_unescape_backslashes(text))
 
 
 def _string_body(previous_body: str, text: str) -> str:
     """Encode ``text`` the way the original body was written (CDATA or escaped)."""
     if _CDATA.fullmatch(previous_body) is not None and "]]>" not in text:
-        return f"<![CDATA[{text}]]>"
+        return f"<![CDATA[{_escape_backslashes(text)}]]>"
     return escape_android_string(text)
 
 
 def escape_manifest_attribute(text: str) -> str:
-    return html.escape(text, quote=True)
+    escaped = html.escape(_escape_backslashes(text), quote=True)
+    return "\\" + escaped if escaped.startswith(("@", "?")) else escaped
 
 
 def _string_element(name: str) -> re.Pattern[str]:
@@ -120,7 +137,7 @@ def apply_app_label(
             )
         return _apply_string_resource(decoded, reference.group(1), label, suffix, log)
 
-    previous = html.unescape(raw)
+    previous = _unescape_backslashes(html.unescape(raw))
     new_label = resolve_label(label, suffix, previous)
     if not new_label or new_label == previous:
         return previous, ""
@@ -143,6 +160,29 @@ def apply_app_label(
     return previous, new_label
 
 
+def _alias_names(values_dirs: list[Path], name: str) -> list[str]:
+    """``name`` plus every string it points to, such as ``@string/title``."""
+    names = [name]
+    for current in names:  # Grows while aliases are found.
+        pattern = _string_element(current)
+        for folder in values_dirs:
+            for xml in sorted(folder.glob("*.xml")):
+                try:
+                    content = xml.read_text(encoding="utf-8", errors="surrogateescape")
+                except OSError:
+                    continue
+                match = pattern.search(content)
+                body = match.group(2).strip() if match else ""
+                reference = _STRING_REFERENCE.fullmatch(body)
+                if (
+                    reference is not None
+                    and not body.startswith("@android:")
+                    and reference.group(1) not in names
+                ):
+                    names.append(reference.group(1))
+    return names
+
+
 def _apply_string_resource(
     decoded: Path,
     name: str,
@@ -151,7 +191,6 @@ def _apply_string_resource(
     log: Callable[[str], None] | None,
 ) -> tuple[str, str]:
     res = decoded / "res"
-    pattern = _string_element(name)
     default_previous = ""
     default_new = ""
     changed_files = 0
@@ -164,6 +203,9 @@ def _apply_string_resource(
         if res.is_dir()
         else []
     )
+    # A suffix belongs on the text itself, so each translation keeps its own name.
+    names = [name] if label.strip() else _alias_names(values_dirs, name)
+    patterns = [_string_element(item) for item in names]
     # Resolve the default translation first so suffix-only locales can fall back.
     for folder in values_dirs:
         for xml in sorted(folder.glob("*.xml")):
@@ -171,20 +213,25 @@ def _apply_string_resource(
                 content = xml.read_text(encoding="utf-8", errors="surrogateescape")
             except OSError:
                 continue
-            match = pattern.search(content)
-            if match is None:
-                continue
-            previous = unescape_android_string(match.group(2))
-            new_label = resolve_label(label, suffix, previous)
-            if folder.name == "values":
-                default_previous = previous
-                default_new = new_label
-            if not new_label or new_label == previous:
-                continue
-            replacement = _string_body(match.group(2), new_label)
-            content = content[: match.start(2)] + replacement + content[match.end(2) :]
-            xml.write_text(content, encoding="utf-8", errors="surrogateescape")
-            changed_files += 1
+            updated = content
+            for pattern in patterns:
+                match = pattern.search(updated)
+                if match is None or (
+                    not label.strip() and _STRING_REFERENCE.fullmatch(match.group(2).strip())
+                ):
+                    continue
+                previous = unescape_android_string(match.group(2))
+                new_label = resolve_label(label, suffix, previous)
+                if folder.name == "values":
+                    default_previous = previous
+                    default_new = new_label
+                if not new_label or new_label == previous:
+                    continue
+                replacement = _string_body(match.group(2), new_label)
+                updated = updated[: match.start(2)] + replacement + updated[match.end(2) :]
+            if updated != content:
+                xml.write_text(updated, encoding="utf-8", errors="surrogateescape")
+                changed_files += 1
     if not default_previous and not changed_files:
         raise AppLabelError(
             f"The display name resource @string/{name} was not found in the decoded files."

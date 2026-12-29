@@ -12,6 +12,7 @@ from quest_renamer.infrastructure.process_runner import (
     OperationCancelled,
     ProcessRunner,
     _private_launch,
+    describe_command_failure,
 )
 
 
@@ -49,6 +50,29 @@ class ProcessRunnerTests(unittest.TestCase):
         combined = "\n".join((*logged, *result.output))
         self.assertNotIn(secret, combined)
         self.assertIn("<hidden>", combined)
+
+    def test_missing_apktool_resources_report_runtime_and_jar(self) -> None:
+        lines = (
+            "Could not load resource: /apktool.properties",
+            "I: Using Apktool (unknown) on game.apk with 8 threads",
+            'Exception in thread "main" java.lang.NullPointerException: inputStream',
+            "at brut.androlib.res.Framework.getApkFile(SourceFile:46)",
+        )
+        logged: list[str] = []
+        jar = "some folder/apktool.jar"
+        with self.assertRaises(CommandFailed) as raised:
+            ProcessRunner().run(
+                [sys.executable, "-c", f"print(*{lines!r}, sep=chr(10)); raise SystemExit(1)",
+                 "-jar", jar],
+                log=logged.append,
+            )
+        self.assertIn("Copy support info", str(raised.exception))
+        self.assertEqual(
+            logged[-2:], [f"Java executable: {sys.executable}", f"Apktool JAR: {jar}"]
+        )
+        self.assertEqual(raised.exception.output, lines)
+        self.assertEqual(describe_command_failure(lines[1:]), lines[2])
+        self.assertEqual(describe_command_failure(lines[:2]), lines[1])
 
     def test_nonzero_exit_raises_a_typed_error(self) -> None:
         with self.assertRaises(CommandFailed) as raised:

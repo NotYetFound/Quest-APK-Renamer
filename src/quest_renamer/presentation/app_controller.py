@@ -36,7 +36,10 @@ from quest_renamer.domain.signing import (
     SigningRestoreResult,
 )
 from quest_renamer.infrastructure.activity_log import ActivityLog
-from quest_renamer.infrastructure.adb_device import AdbDeviceService
+from quest_renamer.infrastructure.adb_device import (
+    AdbDeviceService,
+    normalize_wireless_address,
+)
 from quest_renamer.infrastructure.app_paths import AppPaths, platform_app_paths
 from quest_renamer.infrastructure.build_recovery import (
     clear_build_recovery,
@@ -1225,7 +1228,7 @@ class AppController(QObject):
                 ),
                 None,
             )
-            if saved is not None and saved.get("label") != snapshot.model:
+            if saved is not None and not saved.get("label"):  # Keep a name the user chose.
                 self._commit_settings(
                     self._settings.with_wireless_device(snapshot.serial, snapshot.model)
                 )
@@ -2198,8 +2201,9 @@ class AppController(QObject):
         def worker() -> None:
             try:
                 if action == "connect":
-                    detail = service.connect_wireless(value)  # type: ignore[attr-defined]
-                    address = value
+                    # Save the address the way ADB reports it, not the way it was typed.
+                    address = normalize_wireless_address(value)
+                    detail = service.connect_wireless(address)  # type: ignore[attr-defined]
                 elif action == "disconnect":
                     detail = service.disconnect_wireless(value)  # type: ignore[attr-defined]
                     address = value
@@ -2225,8 +2229,22 @@ class AppController(QObject):
         if action in {"connect", "enable"}:
             normalized = str(address).strip()
             updated = self._settings.with_value("last_wireless_address", normalized)
+            label = ""
+            for item in self._settings.wireless_devices:
+                # Older versions saved the typed text, which never matched the headset.
+                try:
+                    same = normalize_wireless_address(item["address"]) == normalized
+                except OSError:
+                    continue
+                if same and item["address"] != normalized:
+                    label = label or item.get("label", "")
+                    updated = updated.without_wireless_device(item["address"])
+            if any(item["address"] == normalized and item.get("label")
+                   for item in updated.wireless_devices):
+                label = ""
             updated = updated.with_wireless_device(
                 normalized,
+                label,
                 last_connected=dt.datetime.now().astimezone().strftime("%Y-%m-%d %H:%M"),
             )
             self._commit_settings(updated)
@@ -2792,7 +2810,12 @@ class AppController(QObject):
                     and self._install_serial == self._device.serial
                 ):
                     matched = self._library_controller.profile(self._matched_library_profile_id)
-                    original_package = matched.original_package if matched is not None else ""
+                    # "Install finished folder" may have installed another game meanwhile.
+                    if (
+                        matched is not None
+                        and matched.target_package == raw_outcome.bundle.package_name
+                    ):
+                        original_package = matched.original_package
                 try:
                     profile = self._library_controller.record_install(
                         raw_outcome.bundle,
@@ -3386,6 +3409,7 @@ class AppController(QObject):
         self._build_progress = 1.0
         self._build_message = "Build complete"
         self._sync_elapsed_timer()
+        signed = completed_request is None or completed_request.sign_apk
         source_was_replaced = self._bundle is not None and (
             raw_outcome.result.output_root.resolve() == self._bundle.root.resolve()
         )
@@ -3405,7 +3429,10 @@ class AppController(QObject):
                 self.outputChanged.emit()
             if raw_outcome.result.recovery_root is None:
                 self._set_notice(
-                    "Folder renamed in place. The new APK is signed and verified.", "success"
+                    "Folder renamed in place. The new APK is signed and verified."
+                    if signed
+                    else "Folder renamed in place. The new APK is verified but not signed.",
+                    "success",
                 )
             else:
                 self._set_notice(
@@ -3417,12 +3444,13 @@ class AppController(QObject):
                     f"Original source recovery folder: {raw_outcome.result.recovery_root}"
                 )
         else:
-            message = (
-                "Patched copy built, signed, and verified."
-                if self._patch_only_build()
-                else "Renamed copy built, signed, and verified."
+            kind = "Patched" if self._patch_only_build() else "Renamed"
+            self._set_notice(
+                f"{kind} copy built, signed, and verified."
+                if signed
+                else f"{kind} copy built and verified, but not signed.",
+                "success",
             )
-            self._set_notice(message, "success")
         text_report = raw_outcome.result.text_report or (
             raw_outcome.result.output_root / "RENAME-REPORT.txt"
         )

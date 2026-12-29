@@ -57,3 +57,35 @@ def platform_app_paths(
         data=data_base / "quest-apk-renamer",
         cache=cache_base / "quest-apk-renamer",
     )
+
+
+def workspace_record(cache_root: Path, work: Path) -> Path:
+    """Keep ownership records in the user's cache, not in shared ProgramData."""
+    return cache_root / f".{work.name}.record"
+
+
+def workspace_identity(work: Path) -> str:
+    info = work.stat()
+    return f"{info.st_dev}:{info.st_ino}"
+
+
+def build_workspace_root(
+    cache_root: Path,
+    *,
+    system: str | None = None,
+    environment: Mapping[str, str] | None = None,
+) -> Path:
+    """Where temporary build folders go.
+
+    Android's aapt2.exe can't open folders with non-English letters, such as a
+    Windows user folder named in Arabic. ProgramData has a plain path and lets
+    every user create folders in it.
+    """
+    system = system or sys.platform
+    environment = environment if environment is not None else os.environ
+    if not system.startswith("win") or str(cache_root).isascii():
+        return cache_root
+    shared = environment.get("PROGRAMDATA", "")
+    if not shared or not shared.isascii() or not Path(shared).is_dir():
+        return cache_root
+    return Path(shared)

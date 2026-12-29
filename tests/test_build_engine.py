@@ -195,6 +195,67 @@ class BuildEngineTests(unittest.TestCase):
             warning = next(message for message in messages if "Cleanup error:" in message)
             self.assertIn(str(root / "cache" / "quest-renamer-build-"), warning)
 
+    def test_cancel_relocated_build_and_fallback_when_shared_root_is_denied(self) -> None:
+        from quest_renamer.domain.operations import OperationCancelled
+
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            cache, shared = root / "ك" / "build", root / "ProgramData"
+            cache.mkdir(parents=True)
+            shared.mkdir()
+            target = "quest_renamer.infrastructure.apk_build_engine"
+            with patch(target + ".build_workspace_root", return_value=shared):
+                with (
+                    self.assertRaises(OperationCancelled),
+                    _build_workspace(cache, print) as work,
+                ):
+                    self.assertEqual(work.parent, shared)
+                    self.assertEqual(len(list(cache.glob("*.record"))), 1)
+                    raise OperationCancelled()
+                self.assertEqual(list(shared.iterdir()), [])
+                self.assertEqual(list(cache.iterdir()), [])
+                make = tempfile.mkdtemp
+
+                def deny_shared(*, prefix: str, dir: Path) -> str:
+                    if dir == shared:
+                        raise PermissionError("Access denied")
+                    return make(prefix=prefix, dir=dir)
+
+                with (
+                    patch(target + ".tempfile.mkdtemp", side_effect=deny_shared),
+                    _build_workspace(cache, print) as work,
+                ):
+                    self.assertEqual(work.parent, cache)
+                self.assertEqual(list(cache.iterdir()), [])
+
+    def test_relocated_build_keeps_every_tool_path_together_and_cleans_up(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            source, shared = root / "source", root / "shared"
+            source.mkdir()
+            shared.mkdir()
+            apk = source / "game.apk"
+            apk.write_bytes(b"original apk")
+            request = BuildRequest(
+                BundleDraft(source, apk, package_name="com.example.game"),
+                "com.mr.example.game", root / "output",
+            )
+            engine = self._engine(root)
+            runner = engine.runner = RecordingToolRunner()  # type: ignore[assignment]
+            target = "quest_renamer.infrastructure.apk_build_engine.build_workspace_root"
+            with patch(target, return_value=shared):
+                self.assertTrue(engine.build(request).apk.is_file())
+            rebuild = next(command for command in runner.commands if "b" in command)
+            flag, framework, decoded, option, unsigned = rebuild[rebuild.index("b") + 1:]
+            self.assertEqual((flag, option), ("-p", "-o"))
+            for path in (framework, decoded, unsigned):
+                self.assertTrue(Path(path).is_relative_to(shared), path)
+            self.assertEqual(list(shared.iterdir()), [])
+            # A shared folder that can't be used falls back to the usual one.
+            with patch(target, return_value=root / "missing"):
+                again = BuildRequest(request.source, request.package_name, root / "again")
+                self.assertTrue(engine.build(again).apk.is_file())
+
     def test_build_preserves_spaced_asset_obb_names(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)

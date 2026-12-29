@@ -145,6 +145,73 @@ class AppLabelTests(unittest.TestCase):
                 '<string name="app_name"><![CDATA[Cool & Game (Dev)]]></string>', text
             )
 
+    def test_suffix_follows_a_name_that_points_to_another_string(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            _write(root, "AndroidManifest.xml", MANIFEST_REF)
+            default = _write(
+                root,
+                "res/values/strings.xml",
+                '<resources><string name="app_name">@string/title</string>'
+                '<string name="title">Space Game</string></resources>',
+            )
+            french = _write(
+                root,
+                "res/values-fr/strings.xml",
+                '<resources><string name="title">Jeu</string></resources>',
+            )
+            german = _write(
+                root,
+                "res/values-de/strings.xml",
+                '<resources><string name="app_name">Spiel</string></resources>',
+            )
+
+            self.assertEqual(
+                apply_app_label(root, suffix="(Dev)"), ("Space Game", "Space Game (Dev)")
+            )
+            text = default.read_text(encoding="utf-8")
+            self.assertIn('<string name="app_name">@string/title</string>', text)
+            self.assertIn('<string name="title">Space Game (Dev)</string>', text)
+            self.assertIn(">Jeu (Dev)<", french.read_text(encoding="utf-8"))
+            self.assertIn(">Spiel (Dev)<", german.read_text(encoding="utf-8"))
+
+            apply_app_label(root, label="Mine")
+            self.assertIn(
+                '<string name="app_name">Mine</string>', default.read_text(encoding="utf-8")
+            )
+
+    def test_suffix_reports_names_that_cannot_be_followed(self) -> None:
+        for body in ("@android:string/ok", "@string/app_name", "@string/gone"):
+            with self.subTest(body=body), tempfile.TemporaryDirectory() as temporary:
+                root = Path(temporary)
+                _write(root, "AndroidManifest.xml", MANIFEST_REF)
+                xml = f'<resources><string name="app_name">{body}</string></resources>'
+                strings = _write(root, "res/values/strings.xml", xml)
+                with self.assertRaisesRegex(AppLabelError, "was not found"):
+                    apply_app_label(root, suffix="(Dev)")
+                self.assertEqual(strings.read_text(encoding="utf-8"), xml)
+
+    def test_backslashes_survive_in_names(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            manifest = _write(root, "AndroidManifest.xml", MANIFEST_REF)
+            strings = _write(
+                root,
+                "res/values/strings.xml",
+                '<resources><string name="app_name">One\\nTwo \\u00e9</string></resources>',
+            )
+            # Escapes already in the name keep their meaning instead of being doubled.
+            self.assertEqual(
+                apply_app_label(root, suffix="(x)"), ("One\nTwo é", "One\nTwo é (x)")
+            )
+            self.assertIn(">One\\nTwo é (x)<", strings.read_text(encoding="utf-8"))
+            apply_app_label(root, label="AC\\DC")
+            self.assertIn(">AC\\\\DC<", strings.read_text(encoding="utf-8"))
+
+            _write(root, "AndroidManifest.xml", MANIFEST_LITERAL)
+            self.assertEqual(apply_app_label(root, label="AC\\DC")[1], "AC\\DC")
+            self.assertIn('label="AC\\\\DC"', manifest.read_text(encoding="utf-8"))
+
     def test_helpers(self) -> None:
         self.assertEqual(resolve_label(" Custom ", "(x)", "Orig"), "Custom")
         self.assertEqual(resolve_label("", " (x) ", "Orig"), "Orig (x)")

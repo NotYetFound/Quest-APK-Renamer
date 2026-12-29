@@ -4,6 +4,34 @@ All notable changes to Quest APK Renamer are recorded here.
 
 ## [Unreleased]
 
+## [1.6.1] - 2026-12-29
+
+### Fixed
+
+- Fix builds failing on Windows when the user folder name has accented or non-English
+  letters (#49). Show aapt2's own error when it stops a build.
+- Only clear shared Windows build folders recorded by this user's QAPKR cache.
+- Stop attaching separate SHA-256 files to GitHub releases.
+- Installing a finished folder while a Library update is selected no longer lists that
+  game in Library as a copy of the other one.
+- Save Wi-Fi headset addresses with their port, however they were typed, so the saved
+  headset is recognized as connected. Keep names given to saved headsets.
+- Let Bulk queue a loose APK together with game folders beside it, and find both when
+  scanning a parent folder. Copies of the same game in subfolders are skipped.
+- Apply the display-name suffix when a game's name points to another text entry, and
+  keep backslashes in display names.
+- Say when a finished build isn't signed because signing is turned off.
+
+### Diagnostics
+
+- Explain Apktool's missing-resource error and log the Java executable and
+  Apktool JAR paths for troubleshooting (#50).
+
+### Testing
+
+- Run the real APK rebuild test on Windows with an accented build path.
+- Check that a failed OBB transfer can only be retried on the original headset.
+
 ## [1.6.0] - 2026-12-24
 
 ### Added

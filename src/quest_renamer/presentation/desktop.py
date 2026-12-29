@@ -12,6 +12,8 @@ from pathlib import Path
 
 from PySide6.QtCore import Property, QObject, Signal, Slot
 
+from quest_renamer.infrastructure.app_paths import workspace_identity, workspace_record
+
 _SCRATCH = {
     "imports": "qapkr-zip-",
     "build": "quest-renamer-build-",
@@ -26,17 +28,31 @@ def _link(path: Path) -> bool:
     return path.is_symlink()
 
 
-def scratch(cache: Path) -> Iterator[Path]:
+def _recorded(cache: Path, folder: Path) -> bool:
+    record = workspace_record(cache / "build", folder)
+    try:
+        return (not _link(record) and record.is_file()
+                and record.read_text(encoding="ascii") == workspace_identity(folder))
+    except (OSError, UnicodeError):
+        return False
+
+
+def scratch(cache: Path, builds: Path | None = None) -> Iterator[tuple[str, Path]]:
+    """Yield each leftover workspace with its kind. ``builds`` is an extra build root."""
     if _link(cache):
         return
-    for name, prefix in _SCRATCH.items():
-        folder = cache / name
+    folders = [(name, cache / name) for name in _SCRATCH]
+    shared = builds if builds != cache / "build" else None
+    if shared is not None:
+        folders.append(("build", shared))
+    for name, folder in folders:
         if _link(folder) or not folder.is_dir():
             continue
         for child in folder.iterdir():
-            if (not _link(child) and child.is_dir()
-                    and re.fullmatch(prefix + "[a-z0-9_]{8}", child.name)):
-                yield child
+            if (re.fullmatch(_SCRATCH[name] + "[a-z0-9_]{8}", child.name)
+                    and not _link(child) and child.is_dir()
+                    and (folder != shared or _recorded(cache, child))):
+                yield name, child
 
 
 def measure(root: Path) -> int:
@@ -55,13 +71,16 @@ class Desktop(QObject):
     finished = Signal(str, bool)
     routed = Signal(str, list)
 
-    def __init__(self, cache: Path, busy: Callable[[], bool]) -> None:
+    def __init__(
+        self, cache: Path, busy: Callable[[], bool], builds: Path | None = None
+    ) -> None:
         super().__init__()
         self.cache = cache
+        self.builds = builds
         self.busy = busy
         # Snapshot only old workspaces, before any operation starts this session.
         try:
-            self.old = {p: p.stat() for p in scratch(cache)}
+            self.old = {p: p.stat() for _, p in scratch(cache, builds)}
         except OSError:
             self.old = {}
         self._status = "Check for leftover builds, inspections and ZIP imports."
@@ -97,14 +116,20 @@ class Desktop(QObject):
     def _work(self, clear: bool) -> None:
         try:
             sizes = dict.fromkeys(_SCRATCH, 0)
-            for path in scratch(self.cache):
+            outside = 0
+            for kind, path in scratch(self.cache, self.builds):
                 if path not in self.old or not os.path.samestat(self.old[path], path.stat()):
                     continue
                 if clear:
                     shutil.rmtree(path)
+                    if kind == "build" and not path.is_relative_to(self.cache):
+                        workspace_record(self.cache / "build", path).unlink(missing_ok=True)
                 else:
-                    sizes[path.parent.name] += measure(path)
-            total = measure(self.cache) if not _link(self.cache) else 0
+                    size = measure(path)
+                    sizes[kind] += size
+                    if not path.is_relative_to(self.cache):
+                        outside += size
+            total = outside + (measure(self.cache) if not _link(self.cache) else 0)
             mb = 1024**2
             self.finished.emit(
                 f"Cache: {total/mb:,.1f} MB • Reclaimable: {sum(sizes.values())/mb:,.1f} MB "

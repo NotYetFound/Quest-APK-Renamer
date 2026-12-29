@@ -223,6 +223,23 @@ class ProcessRunnerTests(unittest.TestCase):
         self.assertNotIn("13 more", detail)
         self.assertEqual(describe_command_failure(()), "No diagnostic output was produced.")
 
+    def test_failure_description_shows_the_reason_from_aapt2(self) -> None:
+        wrapper = "brut.common.BrutException: Execution failed (exit code = 1): [aapt2.tmp]"
+        output = (
+            "I: Building resources with aapt2...",
+            "W: C:\\Users\\ك\\res: error: failed to open directory: File not found. (2).",
+            "W: error: failed processing manifest.",
+            f'Exception in thread "main" {wrapper}',
+            "\tat brut.util.OS.exec(OS.java:100)",
+            f"Caused by: {wrapper}",
+            "\t... 2 more",
+        )
+        self.assertEqual(
+            describe_command_failure(output),
+            "C:\\Users\\ك\\res: error: failed to open directory: File not found. (2).",
+        )
+        self.assertIn("Execution failed", describe_command_failure(output[3:]))
+
     def test_commands_never_wait_on_an_inherited_stdin(self) -> None:
         runner = ProcessRunner(default_timeout=20)
         result = runner.run(

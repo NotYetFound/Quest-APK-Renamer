@@ -36,7 +36,10 @@ class RealPipelineTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp) / "José test"
             root.mkdir()
-            project = root / "source"
+            # Only the build under test should face the accented path. aapt2.exe can't.
+            plain = Path(temp) / "fixture"
+            plain.mkdir()
+            project = plain / "source"
             project.mkdir()
             values = project / "res" / "values"
             values.mkdir(parents=True)
@@ -65,9 +68,10 @@ class RealPipelineTests(unittest.TestCase):
             apk.parent.mkdir()
             subprocess.run(
                 [str(tools.java), "-jar", str(tools.apktool), "b", str(project),
-                 "-p", str(root / "framework"), "-o", str(apk)],
+                 "-p", str(plain / "framework"), "-o", str(plain / "fixture.apk")],
                 check=True, timeout=120,
             )
+            shutil.copyfile(plain / "fixture.apk", apk)
             engine = StagedApkBuildEngine(
                 tools, signing_root=root / "keys", cache_root=root / "cache",
                 verifier=ApktoolAnalyzer(tools),

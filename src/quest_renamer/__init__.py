@@ -3,7 +3,7 @@
 import sys
 from pathlib import Path
 
-__version__ = "1.6.0"
+__version__ = "1.6.1"
 
 if getattr(sys, "frozen", False):
     _preview = Path(__file__).with_name("preview-version.txt")

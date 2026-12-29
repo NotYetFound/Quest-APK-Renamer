@@ -63,9 +63,7 @@ jobs:
           name: linux-x86_64
           path: |
             dist/Quest-APK-Renamer-*-Linux-x86_64.tar.gz
-            dist/Quest-APK-Renamer-*-Linux-x86_64.tar.gz.sha256
             dist/Quest-APK-Renamer-*-x86_64.AppImage
-            dist/Quest-APK-Renamer-*-x86_64.AppImage.sha256
           if-no-files-found: error
 
   windows:
@@ -89,9 +87,7 @@ jobs:
           name: windows-x86_64
           path: |
             dist/Quest-APK-Renamer-*-Windows-portable.zip
-            dist/Quest-APK-Renamer-*-Windows-portable.zip.sha256
             dist/installer/*.exe
-            dist/installer/*.exe.sha256
           if-no-files-found: error
 
   macos:
@@ -162,7 +158,6 @@ jobs:
           name: macos-${{ matrix.arch }}
           path: |
             dist/Quest-APK-Renamer-*-macOS-${{ matrix.arch }}.dmg
-            dist/Quest-APK-Renamer-*-macOS-${{ matrix.arch }}.dmg.sha256
           if-no-files-found: error
       - name: Remove temporary signing keychain
         if: always()
@@ -205,6 +200,6 @@ jobs:
           else
               args+=(--generate-notes)
           fi
-          mapfile -d '' assets < <(find artifacts -type f -print0)
+          mapfile -d '' assets < <(find artifacts -type f ! -name '*.sha256' -print0)
           ((${#assets[@]} > 0)) || { echo "No release files were downloaded." >&2; exit 1; }
           gh "${args[@]}" "${assets[@]}"

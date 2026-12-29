@@ -21,7 +21,7 @@ from quest_renamer.infrastructure.adb_installer import AdbApkInstaller
 from quest_renamer.infrastructure.apk_analyzer import ApktoolAnalyzer
 from quest_renamer.infrastructure.apk_build_engine import StagedApkBuildEngine
 from quest_renamer.infrastructure.apk_verification import InstallGuard
-from quest_renamer.infrastructure.app_paths import platform_app_paths
+from quest_renamer.infrastructure.app_paths import build_workspace_root, platform_app_paths
 from quest_renamer.infrastructure.detailed_apk_inspector import FullDecodeApkInspector
 from quest_renamer.infrastructure.github_releases import (
     GitHubReleaseChecker,
@@ -230,11 +230,12 @@ def main() -> int:
         toolchain,
         signer_registry=package_root / "resources" / "known-signers.json",
     )
+    build_root = build_workspace_root(paths.cache / "build")
     preflight = AutomaticPreflight(
         tools_ready=toolchain.build_ready,
         unsigned_ready=toolchain.analysis_ready,
         tool_problems=toolchain.problems,
-        cache_root=paths.cache / "build",
+        cache_root=build_root,
     )
     settings_store = JsonSettingsStore(paths.settings_file)
     activity_log = ActivityLog(paths.log_file)
@@ -439,7 +440,9 @@ def main() -> int:
     library_controller.activityMessage.connect(controller.recordActivity)
     controller.settingsChanged.connect(update_controller.refreshPreference)
     desktop = Desktop(
-        paths.cache, lambda: controller.has_active_work() or bulk_controller.has_active_work()
+        paths.cache,
+        lambda: controller.has_active_work() or bulk_controller.has_active_work(),
+        build_root,
     )
     desktop.setParent(engine)
     engine.rootContext().setContextProperty("desktopActions", desktop)

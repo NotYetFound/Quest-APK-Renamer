@@ -551,6 +551,27 @@ class ControllerTests(unittest.TestCase):
             self.assertIsNotNone(request)
             self.assertEqual(request.patches, ())  # type: ignore[union-attr]
 
+    def test_finished_message_says_when_signing_is_off(self) -> None:
+        for signing, expected in ((True, "signed, and verified"), (False, "but not signed")):
+            with self.subTest(signing=signing), tempfile.TemporaryDirectory() as temporary:
+                root = Path(temporary)
+                source = root / "source"
+                source.mkdir()
+                (source / "game.apk").write_bytes(b"apk")
+                store = JsonSettingsStore(root / "settings.json")
+                store.save(AppSettings(sign_apks=signing))
+                controller = AppController(
+                    analyzer=ImmediateAnalyzer(),
+                    build_engine=ImmediateBuilder(),
+                    settings_store=store,
+                    paths=AppPaths(data=root / "data", cache=root / "cache"),
+                )
+                controller.chooseFolderPath(str(source))
+                self._wait_until(lambda ready=controller: ready.canBuild)
+                controller.requestBuild()
+                self._wait_until(lambda ready=controller: ready.hasBuildResult)
+                self.assertIn(expected, controller.notice)
+
     def test_finished_build_uses_cross_desktop_path_opener(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
@@ -874,6 +895,15 @@ class ControllerTests(unittest.TestCase):
 
             controller.installFinishedFolder(QUrl.fromLocalFile(str(finished)))
             self._wait_until(lambda: controller.canRetryObbs)
+            original = controller._device
+            controller._apply_device_snapshot(
+                DeviceSnapshot(True, "connected", "OTHER", "Quest 2", 1_000_000)
+            )
+            controller.retryFailedObbs()
+            self.assertIn("selected Quest changed", controller.notice)
+            self.assertEqual(installer.retry_count, 0)
+            self.assertTrue(controller.canRetryObbs)
+            controller._apply_device_snapshot(original)
             controller.retryFailedObbs()
             self._wait_until(lambda: "Install verified" in controller.notice)
 

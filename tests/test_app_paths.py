@@ -1,7 +1,8 @@
+import tempfile
 import unittest
 from pathlib import Path
 
-from quest_renamer.infrastructure.app_paths import platform_app_paths
+from quest_renamer.infrastructure.app_paths import build_workspace_root, platform_app_paths
 
 
 class AppPathTests(unittest.TestCase):
@@ -51,6 +52,28 @@ class AppPathTests(unittest.TestCase):
             paths.data,
             Path("C:/Users/example/AppData/Local/Quest APK Renamer"),
         )
+
+    def test_builds_avoid_windows_paths_aapt2_cannot_open(self) -> None:
+        with tempfile.TemporaryDirectory() as shared:
+            environment = {"PROGRAMDATA": shared}
+            for user, expected in (
+                ("Sam", None), ("ك", shared), ("José", shared), ("中", shared)
+            ):
+                cache = Path("C:/Users") / user / "cache"
+                with self.subTest(user=user):
+                    self.assertEqual(
+                        build_workspace_root(cache, system="win32", environment=environment),
+                        Path(expected or cache),
+                    )
+            cache = Path("/home/ك/cache")
+            for system, env in (
+                ("linux", environment), ("darwin", environment), ("win32", {}),
+                ("win32", {"PROGRAMDATA": shared + "/missing"}),
+            ):
+                with self.subTest(system=system, env=env):
+                    self.assertEqual(
+                        build_workspace_root(cache, system=system, environment=env), cache
+                    )
 
 
 if __name__ == "__main__":

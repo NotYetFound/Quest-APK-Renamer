@@ -25,6 +25,14 @@ _DIAGNOSTIC = re.compile(
 )
 
 
+def _missing_apktool_resources(output: tuple[str, ...]) -> bool:
+    return (
+        any("Could not load resource: /apktool.properties" in line for line in output)
+        and any("Using Apktool (unknown)" in line for line in output)
+        and any("NullPointerException: inputStream" in line for line in output)
+    )
+
+
 def describe_command_failure(output: tuple[str, ...]) -> str:
     """Pick the most meaningful line from tool output for a one-line error.
 
@@ -34,15 +42,29 @@ def describe_command_failure(output: tuple[str, ...]) -> str:
     """
     if not output:
         return "No diagnostic output was produced."
+    if _missing_apktool_resources(output):
+        return (
+            "Apktool could not load its own resources. Open logs, click Copy support info, "
+            "and include the Java and Apktool JAR lines in your bug report. "
+            "Keep your app data intact."
+        )
     for line in reversed(output):
         if _STACK_NOISE.match(line):
             continue
         if _DIAGNOSTIC.search(line):
+            if "BrutException: Execution failed" in line:
+                # Apktool only repeats the command. aapt2 gave the reason earlier.
+                for earlier in output:
+                    if reason := _AAPT_ERROR.match(earlier):
+                        return reason[1]
             return line.strip()
     for line in reversed(output):
         if line.strip() and not _STACK_NOISE.match(line):
             return line.strip()
     return output[-1].strip()
+
+
+_AAPT_ERROR = re.compile(r"^W: (.*\berror: .+)$")
 
 
 _JAVA_ENCODING_FLAGS = (
@@ -241,6 +263,11 @@ class ProcessRunner:
         returncode = process.wait()
         result = CommandResult(command, returncode, tuple(output))
         if check and returncode != 0:
+            if log and _missing_apktool_resources(result.output) and "-jar" in command:
+                index = command.index("-jar") + 1
+                if index < len(command):
+                    log(f"Java executable: {command[0]}")
+                    log(f"Apktool JAR: {command[index]}")
             raise CommandFailed(command, returncode, result.output)
         return result
 
