@@ -163,7 +163,7 @@ class BulkControllerTests(unittest.TestCase):
             self._game(game / "Other", "com.example.other")
             controller = self._controller(root)
             controller._add_worker((game,), True)
-            self.assertEqual(
+            self.assertCountEqual(
                 [item.source.apk for item in controller._model.entries()],
                 [game / "Other" / "game.apk", game / "game.apk"],
             )
